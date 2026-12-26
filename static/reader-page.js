@@ -1,19 +1,40 @@
 /* Reader page behaviour. Page-specific values come from window.READER (see reader.html). */
 const READER = window.READER;
 
+const pageLoaded = document.readyState === 'complete'
+    ? Promise.resolve()
+    : new Promise(resolve => window.addEventListener('load', resolve, { once: true }));
+
+// Going back, browsers answer requests from their cache, however old, unless told not to.
+const UNCACHED = { cache: 'no-store' };
+
 // Highlight state
 let currentSelection = null;
 let currentHighlightId = null;
 let loadedHighlights = [];
+let changedHighlightIds = new Set(); // changes made here and confirmed since the last request for all began
 // Helper to map TOC filenames to Spine Indices
 // Pass the spine data from python to JS
 const spineMap = READER.spineMap;
 
+// Decode URL escapes (e.g. %27 → '), leaving any that are malformed as they are.
+function decodeEscapes(text) {
+    return text.replace(/(?:%[0-9a-f]{2})+/gi, escapes => {
+        try { return decodeURIComponent(escapes); } catch (e) { return escapes; }
+    });
+}
+
+// The element the URL's anchor points to, which browsers find as written or decoded.
+function findAnchorTarget() {
+    const id = window.location.hash.substring(1);
+    return document.getElementById(id) || document.getElementById(decodeEscapes(id));
+}
+
 function findAndGo(filename) {
     // The TOC usually has specific filenames e.g. "text/part001.html"
     // Sometimes it has anchors "text/part001.html#header"
-    // Decode URL-encoded characters (e.g. %27 → ') to match spineMap keys
-    try { filename = decodeURIComponent(filename); } catch(e) {}
+    // Decode it to match spineMap keys
+    filename = decodeEscapes(filename);
     const cleanFile = filename.split('#')[0];
     const anchor = filename.split('#')[1];
 
@@ -22,12 +43,10 @@ function findAndGo(filename) {
     // Same chapter: just move to the anchor (many books keep several sections in one file).
     if (idx === READER.chapterIndex && anchor) {
         if (window.innerWidth <= 768) closeSidebar();
-        if (window.location.hash === '#' + anchor) {
-            scrollToAnchor();
-            updateActiveTOCItem();
-        } else {
-            window.location.hash = anchor;
-        }
+        const previousHash = window.location.hash;
+        window.location.hash = anchor;
+        // The same section again: there is no hashchange event
+        if (window.location.hash === previousHash) jumpToAnchor();
         return;
     }
 
@@ -46,39 +65,33 @@ function findAndGo(filename) {
     }
 }
 
+function jumpToAnchor() {
+    scrollToAnchor();
+    updateActiveTOCItem();
+}
+
 function scrollToAnchor() {
-    // Check if there's a hash in the URL
-    const hash = window.location.hash;
-    if (hash) {
-        // Remove the # to get the element ID
-        const elementId = hash.substring(1);
-        const targetElement = document.getElementById(elementId);
+    const targetElement = findAnchorTarget();
+    if (!targetElement) return;
 
-        if (targetElement) {
-            // Scroll within the #main container, not the window
-            setTimeout(() => {
-                const mainContainer = document.getElementById('main');
-                const containerRect = mainContainer.getBoundingClientRect();
-                const targetRect = targetElement.getBoundingClientRect();
+    // Scroll within the #main container, not the window
+    setTimeout(() => {
+        const mainContainer = document.getElementById('main');
+        const containerRect = mainContainer.getBoundingClientRect();
+        const targetRect = targetElement.getBoundingClientRect();
 
-                // Calculate the scroll position: current scroll + target position relative to container
-                const scrollTo = mainContainer.scrollTop + (targetRect.top - containerRect.top) - 20; // 20px offset from top
+        // Calculate the scroll position: current scroll + target position relative to container
+        const scrollTo = mainContainer.scrollTop + (targetRect.top - containerRect.top) - 20; // 20px offset from top
 
-                // Smooth scroll within the container
-                mainContainer.scrollTo({
-                    top: scrollTo,
-                    behavior: 'smooth'
-                });
+        // Smooth scroll within the container
+        mainContainer.scrollTo({ top: scrollTo, behavior: 'smooth' });
 
-                // Add a temporary highlight to show where we scrolled
-                targetElement.style.backgroundColor = 'rgba(52, 152, 219, 0.2)';
-                setTimeout(() => {
-                    targetElement.style.backgroundColor = '';
-                }, 2000);
-            }, 100);
-        } else {
-        }
-    }
+        // Add a temporary highlight to show where we scrolled
+        targetElement.style.backgroundColor = 'rgba(52, 152, 219, 0.2)';
+        setTimeout(() => {
+            targetElement.style.backgroundColor = '';
+        }, 2000);
+    }, 100);
 }
 
 function scrollSidebarToActive() {
@@ -110,9 +123,7 @@ function scrollSidebarToActive() {
 }
 
 function tocLinkHref(link) {
-    let href = link.dataset.href || '';
-    try { href = decodeURIComponent(href); } catch (e) {}
-    return href;
+    return decodeEscapes(link.dataset.href || '');
 }
 
 function activateTOCLink(activeLink, { revealInSidebar = true } = {}) {
@@ -138,8 +149,7 @@ function activateTOCLink(activeLink, { revealInSidebar = true } = {}) {
 
 function updateActiveTOCItem() {
     const currentChapterFile = READER.chapterHref;
-    let currentHash = window.location.hash.substring(1);
-    try { currentHash = decodeURIComponent(currentHash); } catch (e) {}
+    const currentHash = decodeEscapes(window.location.hash.substring(1));
     const targetHref = currentHash ? `${currentChapterFile}#${currentHash}` : currentChapterFile;
 
     let exactLink = null;
@@ -153,9 +163,28 @@ function updateActiveTOCItem() {
     activateTOCLink(exactLink || firstChapterLink);
 }
 
+// Last section starting at or above `position`; sections are sorted by top.
+// Sections sharing a top resolve to the first of them.
+function findActiveSection(sections, position) {
+    let low = 0;
+    let high = sections.length;
+    while (low < high) {
+        const mid = (low + high) >> 1;
+        if (sections[mid].top <= position) low = mid + 1;
+        else high = mid;
+    }
+    let index = low - 1;
+    while (index > 0 && sections[index - 1].top === sections[index].top) index--;
+    return sections[index] || null;
+}
+
+// Up to this many sections are simply measured on every update. Beyond that their offsets
+// are kept until something moves them.
+const LIVE_TOC_SECTIONS = 100;
+
 // Scroll-spy: keep the TOC in sync with the section being read when one file
 // holds several TOC entries (e.g. a whole book in a single chapter).
-(function setupTocScrollSpy() {
+function setupTocScrollSpy() {
     const main = document.getElementById('main');
     if (!main) return;
 
@@ -166,27 +195,47 @@ function updateActiveTOCItem() {
             const [file, anchor] = tocLinkHref(link).split('#');
             if (!anchor || file !== READER.chapterHref) return;
             const el = document.getElementById(anchor);
-            if (el && main.contains(el)) sections.push({ link, el });
+            if (el && main.contains(el)) sections.push({ link, el, top: 0, order: sections.length });
+        });
+    }
+
+    // Offsets within the scrolled content, so scrolling itself doesn't change them.
+    function measureSections() {
+        const origin = main.getBoundingClientRect().top - main.scrollTop;
+        for (const section of sections) section.top = section.el.getBoundingClientRect().top - origin;
+        sections.sort((a, b) => a.top - b.top || a.order - b.order); // TOC order breaks ties
+        sectionOffsetsStale = false;
+    }
+
+    // Whether scrolling can move a section's anchor within the content: it is pinned to the
+    // window (or inside something that is), or in a box that scrolls by itself. Or it has no
+    // layout box (display: none or contents), which measures as the window's top.
+    function hasMovingSection() {
+        const checked = new Set([main, document.getElementById('chapterContent')]);
+        return sections.some(({ el }) => {
+            if (el.getClientRects().length === 0) return true;
+            for (let e = el; e && !checked.has(e); e = e.parentElement) {
+                checked.add(e);
+                const { position, overflowY } = getComputedStyle(e);
+                if (/sticky|fixed/.test(position)) return true;
+                if (overflowY !== 'visible' && e.scrollHeight > e.clientHeight) return true;
+            }
+            return false;
         });
     }
 
     let ticking = false;
     let currentLink = null;
+    let sectionOffsetsStale = true;
+    let alwaysMeasure = false;
     function update() {
         ticking = false;
         if (sections === null) collectSections();
         if (sections.length < 2) return;
+        if (sectionOffsetsStale) alwaysMeasure = sections.length <= LIVE_TOC_SECTIONS || hasMovingSection();
+        if (sectionOffsetsStale || alwaysMeasure) measureSections();
 
-        const threshold = main.getBoundingClientRect().top + main.clientHeight * 0.25;
-        let active = null;
-        let activeTop = -Infinity;
-        for (const section of sections) {
-            const top = section.el.getBoundingClientRect().top;
-            if (top <= threshold && top > activeTop) {
-                active = section.link;
-                activeTop = top;
-            }
-        }
+        const active = findActiveSection(sections, main.scrollTop + main.clientHeight * 0.25)?.link;
         if (!active) return;
         if (active !== currentLink) {
             currentLink = active;
@@ -194,6 +243,36 @@ function updateActiveTOCItem() {
             revealLinkIfHidden(active);
         }
     }
+
+    function scheduleUpdate() {
+        if (!ticking) {
+            ticking = true;
+            requestAnimationFrame(update);
+        }
+    }
+
+    // Anchors move when typography, images, notes or the window resize the chapter, and
+    // when the search results above it resize the container around both. A resize that also
+    // scrolls is only seen here after the scroll's update, so that has to be repeated.
+    function onLayoutChange() {
+        sectionOffsetsStale = true;
+        if (sections) scheduleUpdate();
+    }
+    const resizeObserver = new ResizeObserver(onLayoutChange);
+    const content = document.getElementById('chapterContent');
+    [main, content.parentElement, content].forEach(el => resizeObserver.observe(el));
+    // Within a box of fixed height, or between two places, things can also change without
+    // changing the chapter's height: typography, opening and typing notes (which sets their
+    // height), and the paragraph read aloud, all through classes and styles. Reading aloud
+    // changes those with every word, so wait for the next scroll to measure.
+    new MutationObserver(() => { sectionOffsetsStale = true; })
+        .observe(content, { attributes: true, attributeFilter: ['class', 'style'], subtree: true });
+    // Showing highlights and notes,
+    new MutationObserver(onLayoutChange).observe(content, { childList: true, subtree: true });
+    // opening one <details> that closes another, and images, media or fonts arriving. Most of
+    // these events don't bubble.
+    ['toggle', 'load', 'error', 'loadedmetadata'].forEach(type => content.addEventListener(type, onLayoutChange, true));
+    document.fonts?.addEventListener('loadingdone', onLayoutChange);
 
     function revealLinkIfHidden(link) {
         const sidebar = document.getElementById('sidebar');
@@ -205,60 +284,52 @@ function updateActiveTOCItem() {
         }
     }
 
-    main.addEventListener('scroll', () => {
-        if (!ticking) {
-            ticking = true;
-            requestAnimationFrame(update);
-        }
-    }, { passive: true });
-})();
+    main.addEventListener('scroll', scheduleUpdate, { passive: true });
+}
+setupTocScrollSpy();
 
-// Mark the current TOC entry right away; anchors are re-resolved after load.
+// Mark the current TOC entry right away.
 updateActiveTOCItem();
 
-// Call scrollToAnchor when the page loads
-window.addEventListener('load', () => {
-    scrollToAnchor();
-    updateActiveTOCItem();
+// Call scrollToAnchor when the page loads. Without an anchor the scroll-spy may
+// already be tracking the restored position, so leave the TOC to it.
+pageLoaded.then(() => {
+    if (window.location.hash) jumpToAnchor();
 });
 
 // Also call scrollToAnchor when navigating within the same page (hash changes)
-window.addEventListener('hashchange', () => {
-    scrollToAnchor();
-    updateActiveTOCItem();
-});
+window.addEventListener('hashchange', jumpToAnchor);
 
 // ── Preserve scroll position across orientation changes / resizes ──
-(function() {
+// Position as a ratio (resilient to layout changes); null until something scrolls,
+// when there is no position to put back.
+let scrollRatio = null;
+let resizing = false;
+
+function trackScrollRatio() {
+    if (resizing) return;
     const main = document.getElementById('main');
-    if (!main) return;
-    let scrollRatio = 0;
-    let resizing = false;
+    const maxScroll = main.scrollHeight - main.clientHeight;
+    scrollRatio = maxScroll > 0 ? main.scrollTop / maxScroll : 0;
+}
 
-    // Track scroll position as a ratio (resilient to layout changes)
-    main.addEventListener('scroll', () => {
-        if (resizing) return;
-        const maxScroll = main.scrollHeight - main.clientHeight;
-        scrollRatio = maxScroll > 0 ? main.scrollTop / maxScroll : 0;
-    }, { passive: true });
-
-    // On resize/orientation change, restore position after layout settles
-    function onLayoutChange() {
-        resizing = true;
+// On resize/orientation change, restore position after layout settles
+function keepPositionOnResize() {
+    resizing = true;
+    requestAnimationFrame(() => {
         requestAnimationFrame(() => {
-            requestAnimationFrame(() => {
-                const maxScroll = main.scrollHeight - main.clientHeight;
-                if (maxScroll > 0) {
-                    main.scrollTop = scrollRatio * maxScroll;
-                }
-                resizing = false;
-            });
+            resizing = false;
+            if (scrollRatio === null) return;
+            const main = document.getElementById('main');
+            // Instantly: a second resize during a smooth scroll would keep a halfway position.
+            main.scrollTo({ top: scrollRatio * (main.scrollHeight - main.clientHeight), behavior: 'instant' });
         });
-    }
+    });
+}
 
-    window.addEventListener('resize', onLayoutChange);
-    screen.orientation?.addEventListener('change', onLayoutChange);
-})();
+document.getElementById('main').addEventListener('scroll', trackScrollRatio, { passive: true });
+window.addEventListener('resize', keepPositionOnResize);
+screen.orientation?.addEventListener('change', keepPositionOnResize);
 
 function copyChapter() {
     const content = document.getElementById('chapterContent');
@@ -755,6 +826,7 @@ function findHighlightById(highlightId) {
 }
 
 function upsertLoadedHighlight(highlight) {
+    changedHighlightIds.add(highlight.id);
     const normalizedHighlight = {
         ...highlight,
         note: highlight.note || '',
@@ -889,6 +961,7 @@ function unwrapHighlightMarks(highlightId) {
 }
 
 function removeHighlightLocally(highlightId) {
+    changedHighlightIds.add(highlightId);
     removeInlineNote(highlightId);
     unwrapHighlightMarks(highlightId);
 
@@ -925,30 +998,74 @@ function createContentTextWalker(content) {
     });
 }
 
-// Load highlights for current chapter on page load
+// The chapter's current highlights. `timeout` (ms) gives up on a stalled request.
+async function fetchHighlights(timeout) {
+    changedHighlightIds.clear();
+    const controller = new AbortController();
+    const timer = timeout && setTimeout(() => controller.abort(), timeout);
+    try {
+        const url = `${READER.root}/api/books/${bookId}/highlights?chapter_index=${chapterIndex}`;
+        const response = await fetch(url, { ...UNCACHED, signal: controller.signal });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return (await response.json()).highlights;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+// Show the chapter's highlights and notes. They are requested rather than part of the page,
+// which can be older than changes made elsewhere: editing an old note would undo those.
 async function loadHighlights() {
     try {
-        const response = await fetch(`${READER.root}/api/books/${bookId}/highlights`);
-        const data = await response.json();
-        loadedHighlights = data.highlights
-            .filter(h => h.chapter_index === chapterIndex)
-            .map(highlight => ({
+        await pageLoaded;
+        const highlights = await fetchHighlights(5000).catch(error => {
+            console.error('Failed to load highlights, trying again:', error);
+            return fetchHighlights();
+        });
+
+        // The server's list replaces what is known here, in its order: the newest is last, see
+        // newestHighlightAt. Only what was changed here since asking may be missing from it.
+        const isChanged = ({ id }) => changedHighlightIds.has(id);
+        const savedHighlights = highlights
+            .filter(highlight => !isChanged(highlight) || findHighlightById(highlight.id)) // not deleted here
+            .map(highlight => isChanged(highlight) ? findHighlightById(highlight.id) : {
                 ...highlight,
                 note: highlight.note || '',
                 tags: normalizeHighlightTags(highlight.tags || [])
-            }));
+            });
+        const savedIds = new Set(savedHighlights.map(({ id }) => id));
+        const newHighlights = savedHighlights.filter(({ id }) => !findHighlightById(id));
+        const editedHighlights = savedHighlights.filter(highlight => findHighlightById(highlight.id) && !isChanged(highlight));
+        const deletedHighlights = loadedHighlights.filter(highlight => !savedIds.has(highlight.id) && !isChanged(highlight));
 
-        // Apply highlights to content
-        loadedHighlights.forEach(highlight => {
-            applyHighlightToDOM(highlight);
+        editedHighlights.forEach(showEditedNote);
+        keepSelection(() => {
+            deletedHighlights.forEach(({ id }) => removeHighlightLocally(id));
+            loadedHighlights = [...savedHighlights, ...loadedHighlights.filter(({ id }) => !savedIds.has(id))];
+            editedHighlights.forEach(updateHighlightMarkMetadata);
+            applyHighlightsToDOM(newHighlights);
+            if (newHighlights.length + deletedHighlights.length > 0) refreshSearchMatches();
         });
-
         renderBulkTagSuggestions();
-
-        // After highlights are applied, check if we need to scroll to a specific highlight
-        scrollToHighlightFromHash();
     } catch (error) {
         console.error('Failed to load highlights:', error);
+    }
+}
+
+// Show the note of a known highlight if it was edited elsewhere. Text here that differs from
+// the last confirmed note is the reader's own, still to be saved, and stays.
+function showEditedNote({ id, note }) {
+    const knownNote = findHighlightById(id).note;
+    const noteEl = document.querySelector(`.inline-note[data-for-highlight="${id}"]`);
+    const textarea = noteEl?.classList.contains('editing') ? noteEl.querySelector('.inline-note-textarea') : null;
+    const shownNote = textarea ? textarea.value : noteEl?.querySelector('.inline-note-text').textContent ?? '';
+    if (note === knownNote || shownNote.trim() !== knownNote.trim()) return;
+
+    if (textarea) {
+        textarea.value = note; // closing the editor saves this
+        autoGrowTextarea(textarea);
+    } else {
+        updateInlineNote(id, note);
     }
 }
 
@@ -1036,8 +1153,18 @@ function scrollToOffset(targetOffset, searchText) {
     }
 }
 
+// The most recent of the highlights overlapping at an element. It is the innermost mark,
+// unless it was made while the older ones were still loading.
+function newestHighlightAt(element) {
+    const ids = new Set();
+    for (let mark = element; mark = mark?.closest('mark[data-highlight-id]'); mark = mark.parentElement) {
+        ids.add(mark.dataset.highlightId);
+    }
+    return loadedHighlights.filter(highlight => ids.has(highlight.id)).pop()?.id;
+}
+
 function addHighlightMarkListeners(mark, highlightId) {
-    mark.addEventListener('click', (e) => handleHighlightClick(e, highlightId));
+    mark.addEventListener('click', (e) => handleHighlightClick(e, newestHighlightAt(e.target) ?? highlightId));
     mark.addEventListener('mouseenter', (e) => showNoteTooltip(e, highlightId));
     mark.addEventListener('mouseleave', hideNoteTooltip);
 }
@@ -1063,108 +1190,132 @@ function getTextNodesInRange(content, range) {
     while (node = walker.nextNode()) {
         if (range.intersectsNode(node)) {
             textNodes.push(node);
+        } else if (textNodes.length > 0) {
+            break; // past the range
         }
     }
 
     return textNodes;
 }
 
-function createRangeFromOffsets(content, startOffset, endOffset) {
-    if (!Number.isFinite(startOffset) || !Number.isFinite(endOffset) || endOffset <= startOffset) {
-        return null;
-    }
-
+// Index the chapter's text nodes with their offsets, in document order.
+function buildTextIndex(content) {
     const walker = createContentTextWalker(content);
+    const index = [];
+    let start = 0;
     let node;
-    let accumulatedOffset = 0;
-    let startNode = null;
-    let startNodeOffset = 0;
-    let endNode = null;
-    let endNodeOffset = 0;
-
     while (node = walker.nextNode()) {
-        const nodeLength = node.textContent.length;
-        const nodeStart = accumulatedOffset;
-        const nodeEnd = accumulatedOffset + nodeLength;
-
-        if (!startNode && startOffset < nodeEnd) {
-            startNode = node;
-            startNodeOffset = Math.max(0, startOffset - nodeStart);
-        }
-
-        if (!endNode && endOffset <= nodeEnd) {
-            endNode = node;
-            endNodeOffset = Math.max(0, endOffset - nodeStart);
-            break;
-        }
-
-        accumulatedOffset = nodeEnd;
+        index.push({ node, start });
+        start += node.length;
     }
-
-    if (!startNode || !endNode) {
-        return null;
-    }
-
-    const range = document.createRange();
-    range.setStart(startNode, Math.min(startNodeOffset, startNode.length));
-    range.setEnd(endNode, Math.min(endNodeOffset, endNode.length));
-
-    if (range.collapsed) {
-        return null;
-    }
-
-    return range;
+    return index;
 }
 
-// Apply a highlight to the DOM by wrapping text in <mark>
-function applyHighlightToDOM(highlight) {
-    const content = document.getElementById('chapterContent');
-    const highlightText = highlight.text || '';
-    const noteText = highlight.note || '';
-    const highlightTags = normalizeHighlightTags(highlight.tags || []);
+// Position of the first entry ending after `offset` (index.length if there is none).
+function findTextEntry(index, offset) {
+    let low = 0;
+    let high = index.length;
+    while (low < high) {
+        const mid = (low + high) >> 1;
+        if (index[mid].start + index[mid].node.length > offset) high = mid;
+        else low = mid + 1;
+    }
+    return low;
+}
 
-    let marksApplied = 0;
+// Wrap the text between two offsets, one mark per text node, keeping the index
+// in step with the split nodes. Returns the marks in document order.
+function wrapIndexedText(index, startOffset, endOffset, createMark) {
+    const marks = [];
+    for (let i = findTextEntry(index, startOffset); i < index.length && index[i].start < endOffset; i++) {
+        let { node, start } = index[i];
+        if (startOffset > start) {
+            node = node.splitText(startOffset - start);
+            start = startOffset;
+            index.splice(++i, 0, { node, start });
+        }
+        if (endOffset < start + node.length) {
+            index.splice(i + 1, 0, { node: node.splitText(endOffset - start), start: endOffset });
+        }
+        const mark = createMark();
+        node.parentNode.insertBefore(mark, node);
+        mark.appendChild(node);
+        marks.push(mark);
+    }
+    return marks;
+}
+
+// Text range of a saved highlight: its offsets, or the first text node containing
+// its text when it has no usable offsets (legacy records).
+function resolveHighlightOffsets(index, highlight) {
+    const text = highlight.text || '';
+    const last = index[index.length - 1];
+    const contentLength = last ? last.start + last.node.length : 0;
 
     if (Number.isFinite(highlight.start_offset)) {
-        const startOffset = highlight.start_offset;
-        const endOffset = Number.isFinite(highlight.end_offset) && highlight.end_offset > startOffset
-            ? highlight.end_offset
-            : startOffset + highlightText.length;
-
-        const range = createRangeFromOffsets(content, startOffset, endOffset);
-        if (range) {
-            marksApplied = applyHighlightToRange(range, highlight.id, noteText, highlightTags);
-        }
+        // Whole characters only: splitting text truncates offsets, and the index must agree
+        const savedStart = Math.trunc(highlight.start_offset);
+        const start = Math.max(0, savedStart);
+        const end = Number.isFinite(highlight.end_offset) && highlight.end_offset > highlight.start_offset
+            ? Math.trunc(highlight.end_offset)
+            : savedStart + text.length;
+        if (end > start && end <= contentLength) return { start, end };
     }
 
-    // Fallback: if offset-based matching failed, try simple single-node text search
-    if (marksApplied === 0 && highlightText) {
-        const walker = createContentTextWalker(content);
-        let node;
-        while (node = walker.nextNode()) {
-            const localIndex = node.textContent.indexOf(highlightText);
-            if (localIndex === -1) {
-                continue;
-            }
-
-            const range = document.createRange();
-            range.setStart(node, localIndex);
-            range.setEnd(node, localIndex + highlightText.length);
-            marksApplied = applyHighlightToRange(range, highlight.id, noteText, highlightTags);
-            if (marksApplied > 0) {
-                break;
-            }
+    if (text) {
+        for (const { node, start } of index) {
+            const localIndex = node.data.indexOf(text);
+            if (localIndex !== -1) return { start: start + localIndex, end: start + localIndex + text.length };
         }
     }
+    return null;
+}
 
-    if (marksApplied > 0 && noteText.trim()) {
-        const mark = document.querySelector(`mark[data-highlight-id="${highlight.id}"]`);
-        if (mark) {
-            createInlineNote(mark, highlight.id, noteText);
-        }
+// Runs `change`, which marks or unmarks text, without changing what is selected: moving text
+// nodes pushes the ends of a selection out of them, maybe while the reader is dragging.
+function keepSelection(change) {
+    const selection = window.getSelection();
+    const getEnds = () => [[selection.anchorNode, selection.anchorOffset], [selection.focusNode, selection.focusOffset]];
+    const ends = getEnds();
+    if (!ends.some(([node]) => node?.nodeType === Node.TEXT_NODE)) return change();
+
+    const content = document.getElementById('chapterContent');
+    const index = buildTextIndex(content);
+    const positions = ends.map(([node, offset]) => {
+        const entry = index.find(entry => entry.node === node);
+        return entry && { offset: entry.start + offset, isNodeStart: offset === 0 };
+    });
+    change();
+
+    const changedIndex = buildTextIndex(content);
+    const movedEnds = getEnds();
+    const keptEnds = positions.map((position, end) => {
+        const entry = position && changedIndex.find(({ node, start }) => position.isNodeStart
+            ? start === position.offset && node.length > 0
+            : position.offset <= start + node.length);
+        return entry ? [entry.node, position.offset - entry.start] : movedEnds[end];
+    });
+    const isMoved = keptEnds.some(([node, offset], end) => node !== movedEnds[end][0] || offset !== movedEnds[end][1]);
+    if (isMoved) selection.setBaseAndExtent(...keptEnds[0], ...keptEnds[1]);
+}
+
+// Restore saved highlights with a single walk of the chapter. They are applied in
+// order, so of two overlapping highlights the later one is innermost (clickable).
+function applyHighlightsToDOM(highlights) {
+    if (highlights.length === 0) return;
+    const index = buildTextIndex(document.getElementById('chapterContent'));
+
+    for (const highlight of highlights) {
+        const offsets = resolveHighlightOffsets(index, highlight);
+        if (!offsets) continue;
+
+        const marks = wrapIndexedText(index, offsets.start, offsets.end, () => {
+            const mark = createHighlightMarkElement(highlight.id, highlight.note, highlight.tags);
+            addHighlightMarkListeners(mark, highlight.id);
+            return mark;
+        });
+        if (marks.length > 0) createInlineNote(marks[0], highlight.id, highlight.note);
     }
-
-    return marksApplied > 0;
 }
 
 // Text selection detection - Instant highlight on selection
@@ -1246,19 +1397,65 @@ function applyHighlightToRange(range, highlightId, noteText = '', tags = []) {
     return marksApplied;
 }
 
+// Text offsets a range covers, or null if it has no text. Long chapters have tens of
+// thousands of text nodes, so this looks no further than the end of the range.
+function getRangeOffsets(range) {
+    const { startContainer, startOffset, endContainer, endOffset } = range;
+    const walker = createContentTextWalker(document.getElementById('chapterContent'));
+    let start = null;
+    let offset = 0;
+    let node;
+    while (node = walker.nextNode()) {
+        if (start === null) {
+            if (range.intersectsNode(node)) {
+                start = offset + (node === startContainer ? startOffset : 0);
+            }
+        } else if (node !== endContainer && !range.intersectsNode(node)) {
+            break;
+        }
+        if (node === endContainer) return { start, end: offset + endOffset };
+        offset += node.length;
+    }
+    return start === null ? null : { start, end: offset };
+}
+
+function createRangeFromOffsets({ start, end }) {
+    const walker = createContentTextWalker(document.getElementById('chapterContent'));
+    const range = document.createRange();
+    let isStarted = false;
+    let offset = 0;
+    let node;
+    while (node = walker.nextNode()) {
+        const nodeEnd = offset + node.length;
+        if (!isStarted && nodeEnd > start) {
+            range.setStart(node, start - offset);
+            isStarted = true;
+        }
+        if (nodeEnd >= end) {
+            range.setEnd(node, end - offset);
+            break;
+        }
+        offset = nodeEnd;
+    }
+    return range;
+}
+
 // Create highlight and show undo toast above selection
 async function createHighlightInstant(selectionRect) {
     if (!currentSelection) return;
+    const { text, range } = currentSelection;
+    const rangeText = range.toString();
+    const rangeOffsets = getRangeOffsets(range);
 
     // Calculate the actual offset in the content
-    const startOffset = calculateOffset(currentSelection.range);
+    const startOffset = rangeOffsets?.start ?? 0;
 
     const highlightData = {
-        text: currentSelection.text,
+        text,
         chapter_index: chapterIndex,
         chapter_href: chapterHref,
         start_offset: startOffset,
-        end_offset: startOffset + currentSelection.text.length,
+        end_offset: startOffset + text.length,
         color: "yellow"
     };
 
@@ -1274,10 +1471,17 @@ async function createHighlightInstant(selectionRect) {
         if (result.success) {
             // Apply highlight to DOM
             try {
-                const range = currentSelection.range;
-                const createdHighlight = upsertLoadedHighlight(result.highlight);
+                // The highlights requested after load may have included it already, and it may
+                // have been edited since
+                const markedHighlight = findHighlightById(result.highlight.id);
+                const createdHighlight = markedHighlight || upsertLoadedHighlight(result.highlight);
 
-                applyHighlightToRange(range, createdHighlight.id, createdHighlight.note, createdHighlight.tags);
+                if (!markedHighlight) {
+                    // Marks and search matches changed in the meantime can break the range
+                    const isIntact = range.toString() === rangeText || !rangeOffsets;
+                    const currentRange = isIntact ? range : createRangeFromOffsets(rangeOffsets);
+                    applyHighlightToRange(currentRange, createdHighlight.id, createdHighlight.note, createdHighlight.tags);
+                }
                 renderBulkTagSuggestions();
 
                 // Store for undo
@@ -1358,27 +1562,6 @@ async function undoLastHighlight() {
     } catch (error) {
         console.error('Failed to undo highlight:', error);
     }
-}
-
-// Calculate offset of a range in the content
-function calculateOffset(range) {
-    const content = document.getElementById('chapterContent');
-    const walker = createContentTextWalker(content);
-
-    let offset = 0;
-    let node;
-    let found = false;
-
-    while (node = walker.nextNode()) {
-        if (node === range.startContainer) {
-            offset += range.startOffset;
-            found = true;
-            break;
-        }
-        offset += node.textContent.length;
-    }
-
-    return found ? offset : 0;
 }
 
 // Show popup menu for existing highlight
@@ -1802,8 +1985,10 @@ function handleOutsideInteraction(e) {
 document.addEventListener('click', handleOutsideInteraction);
 document.addEventListener('touchend', handleOutsideInteraction);
 
-// Load highlights when page is ready
-window.addEventListener('load', loadHighlights);
+const highlightsReady = loadHighlights();
+// Jumping to one waits for load: images above it would shift the target.
+Promise.all([highlightsReady, pageLoaded]).then(scrollToHighlightFromHash)
+    .catch(error => console.error('Failed to open the linked highlight:', error));
 
 // ===== READING PROGRESS TRACKING =====
 const totalChapters = READER.totalChapters;
@@ -1829,15 +2014,19 @@ function overallPercentFor(chapterPercent) {
 }
 
 let progressFrame = null;
+let shownProgress = null;
 function updateReadingProgress() {
     const chapterPercent = getScrollPercent();
     const overallPercent = overallPercentFor(chapterPercent);
+    document.getElementById('readingProgressFill').style.transform = `scaleX(${overallPercent / 100})`;
+
     const roundedOverall = Math.round(overallPercent);
-    const roundedChapter = Math.round(chapterPercent * 100);
+    const progressText = `Section ${chapterIndex + 1} of ${totalChapters}, ${Math.round(chapterPercent * 100)}% through this section, ${roundedOverall}% through the book`;
+    if (progressText === shownProgress) return;
+    shownProgress = progressText;
     const progress = document.getElementById('readingProgress');
     progress.setAttribute('aria-valuenow', String(roundedOverall));
-    progress.setAttribute('aria-valuetext', `Section ${chapterIndex + 1} of ${totalChapters}, ${roundedChapter}% through this section, ${roundedOverall}% through the book`);
-    document.getElementById('readingProgressFill').style.width = `${overallPercent}%`;
+    progress.setAttribute('aria-valuetext', progressText);
     document.getElementById('readingProgressStatus').textContent = `Section ${chapterIndex + 1} of ${totalChapters} · ${roundedOverall}%`;
 }
 
@@ -1849,45 +2038,82 @@ function requestProgressUpdate() {
     });
 }
 
-// Restore scroll position when returning to a chapter
+// Restore scroll position when returning to a chapter. Until this is true nothing may
+// be saved: the position isn't the reader's yet, or missing images make the chapter
+// so short that its end looks reached (which marks the book completed for good).
 let scrollRestored = false;
-async function restoreScrollPosition() {
-    // Don't restore if the URL targets a specific spot: a TOC/highlight anchor or a search hit
-    if (window.location.hash || new URLSearchParams(window.location.search).has('search')) {
-        scrollRestored = true;
-        return;
-    }
+// Notes still to be shown make it look shorter too, see saveProgress
+let notesPending = READER.hasNotes;
+highlightsReady.then(() => { notesPending = false; });
 
+function scrollToPercent(percent) {
+    const main = document.getElementById('main');
+    main.scrollTo({ top: percent * (main.scrollHeight - main.clientHeight), behavior: 'instant' });
+    scrollRatio = percent; // a resize may come before the scroll event
+    updateReadingProgress();
+}
+
+async function loadSavedProgress() {
     try {
-        const response = await fetch(`${READER.root}/api/books/${bookId}/progress`);
-        const progress = await response.json();
-
-        // Only restore if we're on the same chapter that was saved
-        if (progress.chapter_index === chapterIndex && progress.scroll_percent > 0.01) {
-            const mainContainer = document.getElementById('main');
-            const scrollableHeight = mainContainer.scrollHeight - mainContainer.clientHeight;
-            const targetScroll = progress.scroll_percent * scrollableHeight;
-
-            // Small delay to ensure content is fully rendered
-            setTimeout(() => {
-                mainContainer.scrollTo({
-                    top: targetScroll,
-                    behavior: 'instant'
-                });
-                scrollRestored = true;
-                updateReadingProgress();
-            }, 100);
-        } else {
-            scrollRestored = true;
-        }
+        const response = await fetch(`${READER.root}/api/books/${bookId}/progress`, UNCACHED);
+        return await response.json();
     } catch (err) {
         console.error('Failed to restore scroll position:', err);
-        scrollRestored = true;
+        return null;
     }
 }
 
-// Restore scroll position on page load
-window.addEventListener('load', restoreScrollPosition);
+// Only restore if we're on the same chapter that was saved
+function isSavedHere(progress) {
+    return progress?.chapter_index === chapterIndex && progress.scroll_percent > 0.01;
+}
+
+// Whether the URL targets a specific spot: a TOC/highlight anchor or a search hit. The
+// reader can pick one while the page is still loading.
+function linksToSpot() {
+    return !!window.location.hash || new URLSearchParams(window.location.search).has('search');
+}
+
+function chapterFitsWindow() {
+    const main = document.getElementById('main');
+    return main.scrollHeight <= main.clientHeight;
+}
+
+// Wait for late notes to make a chapter that fits the window scrollable, or for a resize
+// (e.g. rotating the phone) to. Resolves to true if the reader has scrolled by then.
+function waitUntilScrollable() {
+    return new Promise(resolve => {
+        const onResize = () => { if (!chapterFitsWindow()) finish(false); };
+        const onScroll = () => finish(true);
+        const main = document.getElementById('main');
+        function finish(hasScrolled) {
+            window.removeEventListener('resize', onResize);
+            main.removeEventListener('scroll', onScroll);
+            resolve(hasScrolled);
+        }
+        window.addEventListener('resize', onResize);
+        main.addEventListener('scroll', onScroll);
+        highlightsReady.then(() => finish(false));
+    });
+}
+
+async function restoreScrollPosition() {
+    await pageLoaded;
+    const hiddenBefore = timesHidden;
+    const progress = linksToSpot() ? null : await loadSavedProgress();
+    if (isSavedHere(progress)) {
+        // Notes make the chapter longer. They usually arrive about now, but may be late.
+        await Promise.race([highlightsReady, new Promise(resolve => setTimeout(resolve, 100))]);
+        // Without them the chapter may even fit the window, which would be saved as 0%
+        const hasScrolled = notesPending && chapterFitsWindow() && await waitUntilScrollable();
+        if (!hasScrolled && !linksToSpot()) {
+            scrollToPercent(progress.scroll_percent);
+            // Another tab may have saved since, so don't send this back unless the reader moves
+            if (timesHidden !== hiddenBefore || document.visibilityState === 'hidden') lastSavedProgress = progressPayload();
+        }
+    }
+    scrollRestored = true;
+}
 
 function progressPayload() {
     return JSON.stringify({
@@ -1897,34 +2123,66 @@ function progressPayload() {
     });
 }
 
-// Skip saves that would send the same position again (load + restore + the
-// 2s fallback, or pagehide + visibilitychange, otherwise post duplicates).
-let lastSavedProgress = null;
+// Skip saves that would send the same position again (load + restore, or
+// pagehide + visibilitychange, otherwise post duplicates).
+let lastSavedProgress = null; // accepted by the server or handed to a beacon
+let inFlightSave = null;
+let timesHidden = 0;
 
 function saveProgress(finalSave = false) {
     if (!scrollRestored) return;
+    // The position was sent when the page was hidden; the reader may be further in another tab.
+    if (!finalSave && document.visibilityState === 'hidden') return;
+    // This would mark the book completed for good, but maybe its end only looks reached. A page
+    // that is being left can't wait to find out.
+    if (!finalSave && notesPending && overallPercentFor(getScrollPercent()) >= 100) {
+        highlightsReady.then(delayedSave());
+        return;
+    }
     const url = `${READER.root}/api/books/${bookId}/progress`;
     const body = progressPayload();
     if (body === lastSavedProgress) return;
-    lastSavedProgress = body;
+    // An ordinary request still in flight may be cancelled with the page, so a final
+    // save doesn't count on it.
+    if (body === inFlightSave?.body && (!finalSave || inFlightSave.keepalive)) return;
     if (finalSave && navigator.sendBeacon) {
         const sent = navigator.sendBeacon(url, new Blob([body], { type: 'application/json' }));
-        if (sent) return;
+        if (sent) {
+            lastSavedProgress = body;
+            inFlightSave = null;
+            return;
+        }
     }
 
+    const save = { body, keepalive: finalSave };
+    inFlightSave = save;
+    lastSavedProgress = null;
+    // Only the newest save says what the server holds; a failed one can be retried.
+    const settle = saved => {
+        if (inFlightSave !== save) return;
+        inFlightSave = null;
+        if (saved) lastSavedProgress = body;
+    };
     fetch(url, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body,
         keepalive: finalSave
     }).then(response => {
-        if (!response.ok) lastSavedProgress = null;
+        settle(response.ok && !response.redirected); // an expired session redirects to login
     }).catch(err => {
-        lastSavedProgress = null;
+        settle(false);
         if (!finalSave || !navigator.sendBeacon || !navigator.sendBeacon(url, new Blob([body], { type: 'application/json' }))) {
             console.error('Failed to save progress:', err);
         }
     });
+}
+
+// A save for later, called off when the page is hidden: that sends the position itself, and
+// another tab may have saved a newer one by the time the reader is back.
+function delayedSave() {
+    const hiddenBefore = timesHidden;
+    return () => { if (timesHidden === hiddenBefore) saveProgress(); };
 }
 
 // Debounce scroll saves
@@ -1932,31 +2190,32 @@ let progressTimeout = null;
 document.getElementById('main').addEventListener('scroll', () => {
     requestProgressUpdate();
     if (progressTimeout) clearTimeout(progressTimeout);
-    progressTimeout = setTimeout(saveProgress, 1000);
-});
+    progressTimeout = setTimeout(delayedSave(), 1000);
+}, { passive: true });
 
 // Persist during lifecycle transitions where beforeunload is unreliable.
-window.addEventListener('pagehide', () => saveProgress(true));
-document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') saveProgress(true);
-});
+// Only the first counts: a tab closed in the background has nothing new to say.
+function saveLeftPage() {
+    if (document.visibilityState !== 'hidden') saveProgress(true);
+}
+function saveHiddenPage() {
+    if (document.visibilityState !== 'hidden') return;
+    timesHidden++;
+    saveProgress(true);
+}
+window.addEventListener('pagehide', saveLeftPage);
+document.addEventListener('visibilitychange', saveHiddenPage);
 updateReadingProgress();
 
-// Save progress on chapter load (after scroll restoration completes)
-window.addEventListener('load', () => {
-    // Wait for scroll restoration before saving, to avoid overwriting with 0%
-    const waitForRestore = setInterval(() => {
-        if (scrollRestored) {
-            clearInterval(waitForRestore);
-            setTimeout(saveProgress, 200);
-        }
-    }, 50);
-    // Fallback: save after 2 seconds regardless
-    setTimeout(() => {
-        clearInterval(waitForRestore);
-        saveProgress();
-    }, 2000);
-});
+// Coming back from the back/forward cache reopens this chapter without a load. Another
+// page may have saved since, so what we last sent no longer says what the server holds.
+function saveReopenedPage(event) {
+    if (!event.persisted) return;
+    lastSavedProgress = null;
+    inFlightSave = null;
+    saveProgress();
+}
+window.addEventListener('pageshow', saveReopenedPage);
 
 // ===== CHAPTER SEARCH (CSS Highlight API + cross-chapter) =====
 const useHighlightAPI = typeof CSS !== 'undefined' && CSS.highlights;
@@ -2010,50 +2269,94 @@ function updateSearchUI() {
 }
 
 // ---- In-chapter highlighting (CSS Highlight API with DOM fallback) ----
+
+// The chapter's text as runs of adjacent text nodes, each indexed like buildTextIndex.
+// Saved highlights and their notes don't interrupt a run; any other element does, also
+// the book's own <mark>s.
+function collectSearchRuns(content) {
+    const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+        acceptNode(node) {
+            if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+            if (node.matches('.inline-note, script, style')) return NodeFilter.FILTER_REJECT;
+            return node.matches('mark[data-highlight-id]') ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_ACCEPT;
+        }
+    });
+
+    const runs = [];
+    let run = null;
+    let runParent = null;
+    let node;
+    while (node = walker.nextNode()) {
+        if (node.nodeType !== Node.TEXT_NODE) {
+            run = null;
+            continue;
+        }
+        let parent = node.parentElement;
+        while (parent.matches('mark[data-highlight-id]')) parent = parent.parentElement;
+        if (!run || parent !== runParent) {
+            run = [];
+            runs.push(run);
+            runParent = parent;
+        }
+        const previous = run[run.length - 1];
+        run.push({ node, start: previous ? previous.start + previous.node.length : 0 });
+    }
+    return runs;
+}
+
+// Lowercase `text` as the server does, with a way back to the original characters a
+// lowercase span covers: a few characters grow when lowercased (İ becomes two units).
+function lowercaseWithOffsets(text) {
+    const lower = text.toLowerCase();
+    if (lower.length === text.length) return { lower, toOriginal: (start, end) => [start, end] };
+
+    const offsets = [];
+    let position = 0;
+    for (const char of text) {
+        for (let i = 0; i < char.toLowerCase().length; i++) offsets.push(position);
+        position += char.length;
+    }
+    offsets.push(position);
+    return {
+        lower,
+        toOriginal(start, end) {
+            while (offsets[end] === offsets[end - 1]) end++; // ends within a character: take all of it
+            return [offsets[start], offsets[end]];
+        }
+    };
+}
+
 function highlightInChapter(query) {
     clearInChapterHighlights();
     searchRanges = [];
     if (!query || query.length < 2) return;
 
-    const content = document.getElementById('chapterContent');
-    const treeWalker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, {
-        acceptNode(node) {
-            const p = node.parentElement;
-            if (p && (p.closest('.inline-note') || p.closest('.search-container') || p.closest('.highlight-popup') || p.closest('.note-editor') || p.tagName === 'SCRIPT' || p.tagName === 'STYLE')) {
-                return NodeFilter.FILTER_REJECT;
-            }
-            return NodeFilter.FILTER_ACCEPT;
-        }
-    });
-
     const qLower = query.toLowerCase();
-    const nodes = [];
-    while (treeWalker.nextNode()) nodes.push(treeWalker.currentNode);
-
-    for (const node of nodes) {
-        const textLower = node.textContent.toLowerCase();
-        let idx = 0;
-        while ((idx = textLower.indexOf(qLower, idx)) !== -1) {
+    for (const run of collectSearchRuns(document.getElementById('chapterContent'))) {
+        const { lower, toOriginal } = lowercaseWithOffsets(run.map(entry => entry.node.data).join(''));
+        // Step like the server, so the nth match here is the nth result there
+        for (let idx = 0; (idx = lower.indexOf(qLower, idx)) !== -1; idx += query.length) {
+            const [start, end] = toOriginal(idx, idx + qLower.length);
+            const first = run[findTextEntry(run, start)];
+            const last = run[findTextEntry(run, end - 1)];
             const range = document.createRange();
-            range.setStart(node, idx);
-            range.setEnd(node, idx + query.length);
+            range.setStart(first.node, start - first.start);
+            range.setEnd(last.node, end - last.start);
+            if (!useHighlightAPI) {
+                // DOM fallback: wrap the match, in one span per text node it covers
+                const matchIndex = searchRanges.length;
+                wrapIndexedText(run, start, end, () => {
+                    const span = document.createElement('span');
+                    span.className = 'search-match';
+                    span.dataset.match = matchIndex;
+                    return span;
+                });
+            }
             searchRanges.push(range);
-            idx += query.length;
         }
     }
 
-    if (useHighlightAPI) {
-        CSS.highlights.set('search-results', new Highlight(...searchRanges));
-    } else {
-        // DOM fallback — wrap in spans (reverse order to preserve offsets)
-        for (let i = searchRanges.length - 1; i >= 0; i--) {
-            try {
-                const span = document.createElement('span');
-                span.className = 'search-match';
-                searchRanges[i].surroundContents(span);
-            } catch(e) { /* skip cross-element ranges */ }
-        }
-    }
+    if (useHighlightAPI) CSS.highlights.set('search-results', new Highlight(...searchRanges));
 }
 
 function clearInChapterHighlights() {
@@ -2070,37 +2373,53 @@ function clearInChapterHighlights() {
     }
 }
 
-function scrollToCurrentMatch() {
-    if (searchRanges.length === 0) return;
-    // Find the local range index for the current flat result
+// Mark the selected result if it is in this chapter. Returns the Range (or, in the
+// DOM fallback, the element) to scroll to, or null.
+function markCurrentMatch() {
     const current = flatResults[searchCurrentIndex];
-    if (!current || current.chapterIndex !== chapterIndex) return;
+    if (!current || current.chapterIndex !== chapterIndex) return null;
 
-    const localIdx = current.localIndex;
-    if (localIdx < 0 || localIdx >= searchRanges.length) return;
-
+    const range = searchRanges[current.localIndex];
+    if (!range) return null;
     if (useHighlightAPI) {
-        CSS.highlights.set('search-current', new Highlight(searchRanges[localIdx]));
-        // Scroll to range
-        const rect = searchRanges[localIdx].getBoundingClientRect();
-        const main = document.getElementById('main');
+        CSS.highlights.set('search-current', new Highlight(range));
+        return range;
+    }
+    document.querySelectorAll('#chapterContent .search-match.current').forEach(el => el.classList.remove('current'));
+    const spans = document.querySelectorAll(`#chapterContent .search-match[data-match="${current.localIndex}"]`);
+    spans.forEach(span => span.classList.add('current'));
+    return spans[0] || null;
+}
+
+function scrollToCurrentMatch() {
+    const match = markCurrentMatch();
+    if (!match) return;
+
+    const main = document.getElementById('main');
+    const rect = match.getBoundingClientRect();
+    let top;
+    if (useHighlightAPI) {
         // Land the match in the visible area below the search bar/results panel, not under it.
         const panel = document.getElementById('searchResultsPanel');
         const bar = document.getElementById('searchContainer');
         const overlay = panel.classList.contains('show') ? panel : bar;
         const occludedBottom = Math.max(0, overlay.getBoundingClientRect().bottom);
         const visibleTop = Math.min(occludedBottom, main.clientHeight * 0.6);
-        const targetY = main.scrollTop + rect.top - (visibleTop + (main.clientHeight - visibleTop) / 3);
-        main.scrollTo({ top: targetY, behavior: 'smooth' });
+        top = main.scrollTop + rect.top - (visibleTop + (main.clientHeight - visibleTop) / 3);
     } else {
-        // DOM fallback
-        document.querySelectorAll('#chapterContent .search-match.current').forEach(el => el.classList.remove('current'));
-        const spans = document.querySelectorAll('#chapterContent .search-match');
-        if (spans[localIdx]) {
-            spans[localIdx].classList.add('current');
-            spans[localIdx].scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
+        top = main.scrollTop + rect.top - (main.clientHeight - rect.height) / 2;
     }
+
+    if (useHighlightAPI) main.scrollTo({ top, behavior: 'smooth' });
+    // Native, so it also scrolls code listings and tables the match is inside
+    else match.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+// Wrapping saved highlights moves text that existing search matches point into.
+function refreshSearchMatches() {
+    if (!crossChapterResults) return;
+    highlightInChapter(crossChapterResults.query);
+    markCurrentMatch();
 }
 
 // ---- Cross-chapter search via server ----
@@ -2159,9 +2478,7 @@ async function performSearch(query) {
             searchCurrentIndex = firstLocal >= 0 ? firstLocal : 0;
             updateSearchUI();
             highlightActiveResult();
-            if (flatResults[searchCurrentIndex].chapterIndex === chapterIndex) {
-                scrollToCurrentMatch();
-            }
+            scrollToCurrentMatch();
         } else {
             updateSearchUI();
         }
@@ -2278,21 +2595,31 @@ document.addEventListener('keydown', (e) => {
 });
 
 // Restore search state when navigating between chapters
-(function restoreSearch() {
+async function restoreSearch() {
     const params = new URLSearchParams(window.location.search);
     const query = params.get('search');
     if (query) {
         document.getElementById('searchContainer').classList.add('show');
         document.getElementById('searchInput').value = query;
         // Small delay to let chapter content render
-        setTimeout(() => performSearch(query).then(() => {
-            const si = parseInt(params.get('si'));
-            if (!isNaN(si) && si < flatResults.length) {
-                searchCurrentIndex = si;
-                updateSearchUI();
-                highlightActiveResult();
-                scrollToCurrentMatch();
-            }
-        }), 200);
+        await new Promise(resolve => setTimeout(resolve, 200));
+        await performSearch(query);
+        const si = parseInt(params.get('si'));
+        if (!isNaN(si) && si < flatResults.length) {
+            searchCurrentIndex = si;
+            updateSearchUI();
+            highlightActiveResult();
+            scrollToCurrentMatch();
+        }
     }
-})();
+}
+
+restoreSearch();
+
+// ===== OPEN AT THE RIGHT POSITION =====
+// Record the opened chapter once its position is restored, so it is never saved as 0%.
+function saveOpenedChapter() {
+    setTimeout(delayedSave(), 200);
+    setTimeout(delayedSave(), 2000); // again if that failed; otherwise it sends nothing
+}
+restoreScrollPosition().then(saveOpenedChapter);

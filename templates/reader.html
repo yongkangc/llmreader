@@ -341,6 +341,7 @@
             nextIdx: {{ next_idx | tojson }},
             totalChapters: {{ book.spine | length }},
             sectionWeights: {{ section_weights | tojson }},
+            hasNotes: {{ has_notes | tojson }},
             spineMap: { {% for ch in book.spine %}{{ ch.href | tojson }}: {{ ch.order }}{% if not loop.last %}, {% endif %}{% endfor %} },
         };
     </script>

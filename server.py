@@ -358,8 +358,8 @@ def _sanitize_filename(filename: str, fallback_ext: str) -> str:
 
 # Parsed highlights keyed by the file's (mtime_ns, size). Callers mutate what
 # they load, so each call gets a private copy (pickle round-trip is ~2x faster
-# than re-parsing the JSON).
-_HIGHLIGHTS_CACHE: Dict[str, Any] = {"key": None, "blob": None}
+# than re-parsing the JSON). "snapshot" is a shared copy for read-only callers.
+_HIGHLIGHTS_CACHE: Dict[str, Any] = {"key": None, "blob": None, "snapshot": None}
 
 
 def _file_key(path: str):
@@ -367,21 +367,43 @@ def _file_key(path: str):
     return (path, stat.st_mtime_ns, stat.st_size)
 
 
+def _refresh_highlights_cache() -> None:
+    """Re-read the highlights file if it changed since it was cached."""
+    key = _file_key(HIGHLIGHTS_FILE)
+    if _HIGHLIGHTS_CACHE["key"] != key:
+        with open(HIGHLIGHTS_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        blob = pickle.dumps(data, protocol=pickle.HIGHEST_PROTOCOL)
+        _HIGHLIGHTS_CACHE.update(key=key, blob=blob, snapshot=data)
+
+
 def load_highlights() -> Dict[str, Any]:
-    """Load highlights from JSON file."""
+    """Load a private, mutable copy of all highlights."""
     if not os.path.exists(HIGHLIGHTS_FILE):
         return {}
 
     try:
-        key = _file_key(HIGHLIGHTS_FILE)
-        if _HIGHLIGHTS_CACHE["key"] != key:
-            with open(HIGHLIGHTS_FILE, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            _HIGHLIGHTS_CACHE.update(key=key, blob=pickle.dumps(data, protocol=pickle.HIGHEST_PROTOCOL))
+        _refresh_highlights_cache()
         return pickle.loads(_HIGHLIGHTS_CACHE["blob"])
     except Exception as e:
         print(f"Error loading highlights: {e}")
         return {}
+
+
+def read_book_highlights(book_id: str) -> List[Dict[str, Any]]:
+    """One book's highlight records, shared with the cache: callers must not mutate them."""
+    if not os.path.exists(HIGHLIGHTS_FILE):
+        return []
+
+    try:
+        _refresh_highlights_cache()
+        if _HIGHLIGHTS_CACHE["snapshot"] is None:
+            _HIGHLIGHTS_CACHE["snapshot"] = pickle.loads(_HIGHLIGHTS_CACHE["blob"])
+        records = _HIGHLIGHTS_CACHE["snapshot"].get(book_id, {}).get("highlights")
+        return [hl for hl in records or [] if isinstance(hl, dict)]  # skip damaged entries
+    except Exception as e:
+        print(f"Error loading highlights: {e}")
+        return []
 
 
 def save_highlights(highlights: Dict[str, Any]) -> None:
@@ -392,7 +414,12 @@ def save_highlights(highlights: Dict[str, Any]) -> None:
         temp_file = HIGHLIGHTS_FILE + '.tmp'
         with open(temp_file, 'w', encoding='utf-8') as f:
             json.dump(highlights, f, ensure_ascii=False, separators=(",", ":"))
+        # The rename keeps the temp file's mtime and size, so this key identifies
+        # exactly what we wrote even if someone else replaces the file right after.
+        key = (HIGHLIGHTS_FILE, *_file_key(temp_file)[1:])
+        blob = pickle.dumps(highlights, protocol=pickle.HIGHEST_PROTOCOL)
         os.replace(temp_file, HIGHLIGHTS_FILE)
+        _HIGHLIGHTS_CACHE.update(key=key, blob=blob, snapshot=None)
     except Exception as e:
         print(f"Error saving highlights: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to save highlights: {e}")
@@ -457,10 +484,17 @@ def normalize_highlight_tags(tags_input: Any) -> List[str]:
     return normalized
 
 
+def normalize_highlight_note(note: Any) -> str:
+    """Text of a stored note. Records may hold anything."""
+    if isinstance(note, (int, float)) and not isinstance(note, bool):
+        return str(note)
+    return note if isinstance(note, str) else ""
+
+
 def hydrate_highlight_record(highlight: Dict[str, Any]) -> Dict[str, Any]:
     """Ensure highlight records include backward-compatible defaults."""
     hydrated = dict(highlight)
-    hydrated["note"] = hydrated.get("note", "")
+    hydrated["note"] = normalize_highlight_note(hydrated.get("note"))
     hydrated["color"] = hydrated.get("color", "yellow")
     hydrated["tags"] = normalize_highlight_tags(hydrated.get("tags", []))
     return hydrated
@@ -933,7 +967,8 @@ async def read_chapter(request: Request, book_id: str, chapter_ref: str):
         "chapter_index": chapter_index,
         "book_id": book_id,
         "prev_idx": prev_idx,
-        "next_idx": next_idx
+        "next_idx": next_idx,
+        "has_notes": any(hl["note"].strip() for hl in chapter_highlights(book_id, chapter_index)),
     })
 
 _IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
@@ -1338,17 +1373,20 @@ async def get_all_highlights():
     return hydrate_highlights_collection(highlights)
 
 
+def chapter_highlights(book_id: str, chapter_index: Optional[int] = None) -> List[Dict[str, Any]]:
+    """A book's highlights as the reader page expects them, optionally limited to one chapter."""
+    def is_wanted(value: Any) -> bool:
+        return chapter_index is None or (value == chapter_index and not isinstance(value, bool))  # False == 0
+
+    return [hydrate_highlight_record(hl) for hl in read_book_highlights(book_id) if is_wanted(hl.get("chapter_index"))]
+
+
 @app.get("/api/books/{book_id}/highlights")
-async def get_book_highlights(book_id: str):
+async def get_book_highlights(book_id: str, chapter_index: Optional[int] = None):
     """
-    Returns highlights for a specific book.
+    Returns highlights for a specific book, optionally limited to one chapter.
     """
-    highlights = load_highlights()
-    book_highlights = [
-        hydrate_highlight_record(hl)
-        for hl in highlights.get(book_id, {}).get('highlights', [])
-    ]
-    return {"highlights": book_highlights}
+    return {"highlights": chapter_highlights(book_id, chapter_index)}
 
 
 @app.post("/api/books/{book_id}/highlights")

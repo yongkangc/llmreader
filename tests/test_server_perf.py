@@ -1,3 +1,4 @@
+import re
 import json
 import os
 import sys
@@ -110,6 +111,117 @@ def test_highlight_cache_sees_external_writes_and_returns_copies(library):
     path.write_text(json.dumps({"b": {"highlights": []}}))
     os.utime(path, ns=(1, 2_000_000_000_000_000_000))
     assert server.load_highlights() == {"b": {"highlights": []}}
+
+
+def test_saved_highlights_are_served_without_reparsing(library, monkeypatch):
+    server.save_highlights({"a": {"highlights": [{"id": "1", "chapter_index": 0}]}})
+    monkeypatch.setattr(server.json, "load", lambda _: pytest.fail("re-read our own write"))
+    assert server.load_highlights()["a"]["highlights"][0]["id"] == "1"
+    assert server.read_book_highlights("a")[0]["id"] == "1"
+
+
+def test_failed_highlight_save_keeps_serving_what_is_on_disk(library, monkeypatch):
+    before = {"a": {"highlights": [{"id": "1"}]}}
+    server.save_highlights(before)
+
+    def fail(*_):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server.os, "replace", fail)
+        with pytest.raises(server.HTTPException):
+            server.save_highlights({})
+    assert server.load_highlights() == before
+
+
+def test_book_highlights_can_be_limited_to_a_chapter(library):
+    client, _ = library
+    server.save_highlights({"b": {"highlights": [
+        {"id": "1", "chapter_index": 0}, {"id": "2", "chapter_index": 1, "tags": [" X "]}, {"id": "3"},
+    ]}})
+
+    def ids(query=""):
+        response = client.get(f"/api/books/b/highlights{query}")
+        return [h["id"] for h in response.json()["highlights"]]
+
+    assert ids() == ["1", "2", "3"]
+    assert ids("?chapter_index=1") == ["2"]
+    assert ids("?chapter_index=9") == []
+    only = client.get("/api/books/b/highlights?chapter_index=1").json()["highlights"][0]
+    assert (only["note"], only["tags"]) == ("", ["x"])
+
+    client.put("/api/highlights/2", json={"note": "edited"})
+    assert client.get("/api/books/b/highlights?chapter_index=1").json()["highlights"][0]["note"] == "edited"
+
+
+def test_saving_progress_preserves_other_books_records(library):
+    client, tmp = library
+    make_book(tmp / "s_data", ["one"])
+    others = {"a": [1], "b": None, "c": "x", "d": 5, "e": {"chapter_index": 2, "extra": True}}
+    progress_file = Path(server.PROGRESS_FILE)
+    progress_file.write_text(json.dumps(others))
+    payload = {"chapter_index": 0, "scroll_percent": 0.5, "total_chapters": 1}
+    assert client.get("/read/s_data/0").status_code == 200
+    assert client.put("/api/books/s_data/progress", json=payload).status_code == 200
+    assert client.put("/api/books/s_data/completed", json={"completed": True}).status_code == 200
+    stored = json.loads(progress_file.read_text())
+    assert stored.pop("s_data")["scroll_percent"] == 0.5
+    assert stored == others
+
+
+@pytest.mark.parametrize("stored, chapters", [
+    (False, []), (True, []), ("0", []), (None, []), ([0], []), (0, [0]), (1, [1]), (1.0, [1]),
+])
+def test_only_numbers_are_chapter_indices(library, stored, chapters):
+    # As compared in the browser before: false is not 0.
+    client, tmp = library
+    make_book(tmp / "i_data", ["one", "two"])
+    created = client.post("/api/books/i_data/highlights", json={"text": "one", "chapter_index": stored, "note": "n"})
+    assert created.status_code == 200
+    listed = [i for i in range(2) if client.get(f"/api/books/i_data/highlights?chapter_index={i}").json()["highlights"]]
+    assert listed == [i for i in range(2) if page_has_notes(client, f"/read/i_data/{i}")] == chapters
+    assert len(client.get("/api/books/i_data/highlights").json()["highlights"]) == 1
+
+
+def page_has_notes(client, url):
+    page = client.get(url)
+    assert page.status_code == 200
+    return json.loads(re.search(r"^ *hasNotes: (.*),$", page.text, re.M).group(1))
+
+
+def test_reader_page_tells_whether_its_chapter_has_notes(library):
+    client, tmp = library
+    make_book(tmp / "n_data", ["one", "two"])
+    server.save_highlights({"n_data": {"highlights": [
+        {"id": "1", "chapter_index": 0, "note": " \n"}, {"id": "2", "chapter_index": 1, "note": "secret"},
+    ]}})
+    assert [page_has_notes(client, f"/read/n_data/{i}") for i in range(2)] == [False, True]
+    # Not the notes themselves, which may be outdated once the page is used.
+    assert "secret" not in client.get("/read/n_data/1").text
+
+
+@pytest.mark.parametrize("entry, ids", [
+    ({"highlights": [None, 5, "x", [], {"id": "1", "chapter_index": 0}]}, ["1"]),
+    ({"highlights": None}, []), ({"highlights": 5}, []), ({}, []), (None, []), ([], []),
+])
+def test_damaged_highlight_records_are_skipped(library, entry, ids):
+    client, tmp = library
+    make_book(tmp / "d_data", ["one"])
+    server.save_highlights({"d_data": entry})
+    assert page_has_notes(client, "/read/d_data/0") is False
+    assert [h["id"] for h in client.get("/api/books/d_data/highlights").json()["highlights"]] == ids
+
+
+@pytest.mark.parametrize("stored, text", [
+    (123, "123"), (1.5, "1.5"), (None, ""), (True, ""), (["a"], ""), ({"a": 1}, ""), ("mine", "mine"),
+])
+def test_malformed_notes_already_stored_stay_readable(library, stored, text):
+    client, tmp = library
+    make_book(tmp / "m_data", ["one"])
+    server.save_highlights({"m_data": {"highlights": [{"id": "1", "chapter_index": 0, "text": "one", "note": stored}]}})
+    assert page_has_notes(client, "/read/m_data/0") is bool(text)
+    assert client.get("/api/books/m_data/highlights").json()["highlights"][0]["note"] == text
+    assert (f"Note: {text}\n" in server.export_to_obsidian_markdown()) is bool(text)
 
 
 def test_sized_images_are_lazy_loaded_unsized_are_not():
