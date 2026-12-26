@@ -1027,7 +1027,7 @@ async function loadHighlights() {
         loadedHighlights = [...savedHighlights, ...loadedHighlights];
 
         applyHighlightsToDOM(savedHighlights);
-        refreshSearchMatches();
+        if (savedHighlights.length > 0) refreshSearchMatches();
         renderBulkTagSuggestions();
     } catch (error) {
         console.error('Failed to load highlights:', error);
@@ -1332,19 +1332,45 @@ function applyHighlightToRange(range, highlightId, noteText = '', tags = []) {
     return marksApplied;
 }
 
+// Text offsets a range covers, or null if it has no text.
+function getRangeOffsets(range) {
+    const covered = buildTextIndex(document.getElementById('chapterContent'))
+        .filter(({ node }) => range.intersectsNode(node));
+    if (covered.length === 0) return null;
+    const first = covered[0];
+    const last = covered[covered.length - 1];
+    return {
+        start: first.start + (first.node === range.startContainer ? range.startOffset : 0),
+        end: last.start + (last.node === range.endContainer ? range.endOffset : last.node.length)
+    };
+}
+
+function createRangeFromOffsets({ start, end }) {
+    const index = buildTextIndex(document.getElementById('chapterContent'));
+    const first = index[findTextEntry(index, start)];
+    const last = index[findTextEntry(index, end - 1)];
+    const range = document.createRange();
+    range.setStart(first.node, start - first.start);
+    range.setEnd(last.node, end - last.start);
+    return range;
+}
+
 // Create highlight and show undo toast above selection
 async function createHighlightInstant(selectionRect) {
     if (!currentSelection) return;
+    const { text, range } = currentSelection;
+    const rangeText = range.toString();
+    const rangeOffsets = getRangeOffsets(range);
 
     // Calculate the actual offset in the content
-    const startOffset = calculateOffset(currentSelection.range);
+    const startOffset = calculateOffset(range);
 
     const highlightData = {
-        text: currentSelection.text,
+        text,
         chapter_index: chapterIndex,
         chapter_href: chapterHref,
         start_offset: startOffset,
-        end_offset: startOffset + currentSelection.text.length,
+        end_offset: startOffset + text.length,
         color: "yellow"
     };
 
@@ -1360,13 +1386,15 @@ async function createHighlightInstant(selectionRect) {
         if (result.success) {
             // Apply highlight to DOM
             try {
-                const range = currentSelection.range;
                 // The highlights requested after load may have included it already
                 const isMarked = Boolean(findHighlightById(result.highlight.id));
                 const createdHighlight = upsertLoadedHighlight(result.highlight);
 
                 if (!isMarked) {
-                    applyHighlightToRange(range, createdHighlight.id, createdHighlight.note, createdHighlight.tags);
+                    // Marks and search matches changed in the meantime can break the range
+                    const isIntact = range.toString() === rangeText || !rangeOffsets;
+                    const currentRange = isIntact ? range : createRangeFromOffsets(rangeOffsets);
+                    applyHighlightToRange(currentRange, createdHighlight.id, createdHighlight.note, createdHighlight.tags);
                 }
                 renderBulkTagSuggestions();
 
@@ -2428,8 +2456,9 @@ async function performSearch(query, opening = false) {
             searchCurrentIndex = firstLocal >= 0 ? firstLocal : 0;
             updateSearchUI();
             highlightActiveResult();
-            if (flatResults[searchCurrentIndex].chapterIndex === chapterIndex && latestJump === jumpBefore && !opening) {
-                scrollToCurrentMatch();
+            if (!opening) {
+                markCurrentMatch();
+                if (latestJump === jumpBefore) scrollToCurrentMatch();
             }
         } else {
             updateSearchUI();
@@ -2562,11 +2591,16 @@ async function restoreSearch() {
             updateSearchUI();
             highlightActiveResult();
         }
-        if (!latestJump && flatResults[searchCurrentIndex]?.chapterIndex === chapterIndex) scrollToCurrentMatch(true);
+        markCurrentMatch();
+        if (!latestJump) scrollToCurrentMatch(true);
     }
 }
 
 // ===== OPEN AT THE RIGHT POSITION =====
 const linkJump = findLinkJump({ search: restoreSearch(), highlight: highlightJump, anchor: anchorJump });
 // Record the opened chapter once its position is restored, so it is never saved as 0%.
-restoreScrollPosition(linkJump).then(() => setTimeout(saveProgress, 200));
+function saveOpenedChapter() {
+    setTimeout(saveProgress, 200);
+    setTimeout(saveProgress, 2000); // again if that failed; otherwise it sends nothing
+}
+restoreScrollPosition(linkJump).then(saveOpenedChapter);

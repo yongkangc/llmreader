@@ -9,7 +9,7 @@ import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "static" / "reader-page.js"
 FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "findActiveSection",
-             "progressPayload", "saveProgress", "saveReopenedPage", "scrollToPercent",
+             "progressPayload", "saveProgress", "saveOpenedChapter", "getRangeOffsets", "createRangeFromOffsets", "saveReopenedPage", "scrollToPercent",
              "canShowBeforeLoad", "loadSavedProgress", "scrollSettled", "getScrollLayout", "yieldToScrolling", "openLink", "isSavedHere",
              "restoreSavedPosition", "restoreScrollPosition",
              "trackScrollRatio", "keepPositionOnResize", "cameFromOutsideBook", "findLinkJump",
@@ -200,6 +200,19 @@ def test_scroll_spy_finds_section_at_position(position, expected):
     ("scrollRestored = false; saveProgress(true)", []),
 ])
 def test_progress_saves(steps, expected):
+    assert run_js(f"(async () => {{ {steps}; return sent; }})()") == expected
+
+
+@pytest.mark.parametrize("answer, expected", [
+    ("respond(0)", [["fetch", 0.1]]),
+    ("settled()", [["fetch", 0.1]]),  # still pending
+    ("disconnect(0)", [["fetch", 0.1], ["fetch", 0.1]]),
+    ("respond(0, false)", [["fetch", 0.1], ["fetch", 0.1]]),
+])
+def test_the_first_save_of_a_chapter_is_tried_again_if_it_fails(answer, expected):
+    steps = f"""const wait = setTimeout, timers = {{}};
+        globalThis.setTimeout = (f, ms) => ms ? timers[ms] = f : wait(f);
+        saveOpenedChapter(); timers[200](); await {answer}; timers[2000]()"""
     assert run_js(f"(async () => {{ {steps}; return sent; }})()") == expected
 
 
@@ -832,13 +845,47 @@ def test_a_highlight_made_while_loading_is_shown_once(answers):
         const old = {{ id: 'old' }}, made = {{ id: 'made' }};
         Object.assign(globalThis, {{
             currentSelection: {{ range: {{}}, text: 'made' }}, chapterHref: '', lastHighlightId: null, calculateOffset: () => 0,
-            showUndoToast() {{}}, hideUndoToast() {{}}, applyHighlightToRange: (range, id) => marks.push([id]),
+            buildTextIndex: () => [], showUndoToast() {{}}, hideUndoToast() {{}}, applyHighlightToRange: (range, id) => marks.push([id]),
         }});
         window.getSelection = () => ({{ removeAllRanges() {{}} }});
         const created = () => respond(1, true, false, {{ success: true, highlight: made }});
         loadHighlights(); await load(); createHighlightInstant({{}}); {answers}"""
     assert open_chapter(steps, "[marks.map(m => m[0]).sort(), loadedHighlights.map(h => h.id).sort()]") \
         == [["made", "old"], ["made", "old"]]
+
+
+@pytest.mark.parametrize("highlights, refreshes", [("", 0), ("{ id: 'a' }", 1)])
+def test_search_matches_are_only_refreshed_for_highlights_that_moved_them(highlights, refreshes):
+    steps = f"""{HIGHLIGHTS}; navigationType = 'reload'; let refreshed = 0;
+        globalThis.refreshSearchMatches = () => {{ refreshed++; }};
+        loadHighlights(); await load(); await listed({highlights})"""
+    assert open_chapter(steps, "refreshed") == refreshes
+
+
+# From "world" to "tw" is selected; `change` happens in the page before the highlight is created.
+@pytest.mark.parametrize("change, expected", [
+    ("", "live"),
+    # Other marks split the text and collapse the range.
+    ("wrapIndexedText(index, 1, 12, () => new Element('i')); live.text = ''", [4, 11]),
+])
+def test_a_pending_highlight_is_marked_where_it_was_selected(change, expected):
+    steps = f"""const {{ index }} = chapter(['one world', 'two']);
+        const live = {{
+            text: 'worldtw', startContainer: index[0].node, startOffset: 4, endContainer: index[1].node, endOffset: 2,
+            intersectsNode: () => true, toString() {{ return this.text; }},
+        }};
+        const applied = [], at = ([node, offset]) => index.find(entry => entry.node === node).start + offset;
+        Object.assign(globalThis, {{
+            document: {{ getElementById: () => null, createRange: () => ({{
+                setStart(...start) {{ this.start = at(start); }}, setEnd(...end) {{ this.end = at(end); }},
+            }}) }},
+            buildTextIndex: () => index, loadedHighlights: [], currentSelection: {{ text: 'world tw', range: live }},
+            chapterHref: '', calculateOffset: () => 4, renderBulkTagSuggestions() {{}}, showUndoToast() {{}},
+            applyHighlightToRange: range => applied.push(range === live ? 'live' : [range.start, range.end]),
+        }});
+        createHighlightInstant({{}}); {change};
+        await respond(0, true, false, {{ success: true, highlight: {{ id: 'made' }} }})"""
+    assert run_js(f"(async () => {{ {steps}; return applied; }})()") == [expected]
 
 
 # Marks as nested in the page, outermost first; the innermost is clicked.
@@ -870,7 +917,8 @@ SEARCHING = """
         document: { getElementById: () => element }, searchAbortController: null, searchCurrentIndex: -1,
         searchRanges: [], flatResults: [], crossChapterResults: null, scrolls: [],
         clearInChapterHighlights() {}, highlightInChapter() {}, renderResultsPanel() {},
-        updateSearchUI() {}, highlightActiveResult() {}, scrollToCurrentMatch() { scrolls.push(searchCurrentIndex); },
+        updateSearchUI() {}, highlightActiveResult() {}, marks: [],
+        markCurrentMatch() { marks.push(searchCurrentIndex); }, scrollToCurrentMatch() { scrolls.push(searchCurrentIndex); },
     });
     const found = () => respond(0, true, false, { results: [{ chapter_index: 0, matches: [{}, {}, {}, {}] }] })"""
 
@@ -878,7 +926,7 @@ SEARCHING = """
 @pytest.mark.parametrize("jump, expected", [("", [0]), ("startReaderJump('anchor')", [])])
 def test_late_search_results_do_not_undo_a_newer_jump(jump, expected):
     steps = f"{SEARCHING}; performSearch('word'); {jump}; await found()"
-    assert run_js(f"(async () => {{ {steps}; return scrolls; }})()") == expected
+    assert run_js(f"(async () => {{ {steps}; return [scrolls, marks]; }})()") == [expected, [0]]
 
 
 @pytest.mark.parametrize("before, after, scrolls", [
@@ -889,4 +937,4 @@ def test_scrolling_away_from_a_search_link_only_selects_its_match(before, after,
     steps = f"""{SEARCHING}; globalThis.window = {{ location: {{ search: '?search=word&si=3' }} }};
         const opened = restoreSearch(); {before};
         await new Promise(resolve => setTimeout(resolve, 250)); {after}; await found(); await opened"""
-    assert run_js(f"(async () => {{ {steps}; return [scrolls, searchCurrentIndex]; }})()") == [scrolls, 3]
+    assert run_js(f"(async () => {{ {steps}; return [scrolls, searchCurrentIndex, marks]; }})()") == [scrolls, 3, [3]]
