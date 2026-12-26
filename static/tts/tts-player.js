@@ -622,7 +622,6 @@ const TtsPlayer = {
         // Scroll so element is ~30% from top
         const targetScroll = main.scrollTop + rect.top - mainRect.top - (mainRect.height * 0.3);
 
-        if (canScrollTo(targetScroll)) startReaderJump('tts'); // both in reader-page.js
         main.scrollTo({
             top: Math.max(0, targetScroll),
             behavior: 'smooth'

@@ -5,26 +5,6 @@ const pageLoaded = document.readyState === 'complete'
     ? Promise.resolve()
     : new Promise(resolve => window.addEventListener('load', resolve, { once: true }));
 
-// The latest spot the reader asked to see since the page opened (TOC entry, search
-// result, read-aloud, or by scrolling away from a pending link), or null. Once set,
-// work left over from opening may not scroll.
-let latestJump = null;
-let supersedeOpening;
-const openingSuperseded = new Promise(resolve => { supersedeOpening = resolve; });
-
-// `started` may be a promise for when the jump begins to scroll.
-function startReaderJump(kind, started) {
-    latestJump = { kind };
-    supersedeOpening(started);
-}
-
-// Whether scrolling to `top` would move the page at all. If not, a jump there leaves the
-// saved position to be restored as usual.
-function canScrollTo(top) {
-    const layout = getScrollLayout();
-    return Math.abs(Math.min(layout.range, Math.max(0, top)) - layout.top) > 2;
-}
-
 // Going back, browsers answer requests from their cache, however old, unless told not to.
 const UNCACHED = { cache: 'no-store' };
 
@@ -84,41 +64,33 @@ function findAndGo(filename) {
     }
 }
 
-// Go to the URL's anchor on the reader's request.
 function jumpToAnchor() {
-    const started = scrollToAnchor();
-    if (findAnchorTarget()) startReaderJump('anchor', started);
+    scrollToAnchor();
     updateActiveTOCItem();
 }
 
-// Resolves once the scroll has started.
-async function scrollToAnchor() {
-    // Check if there's a hash in the URL
-    const hash = window.location.hash;
-    if (hash) {
-        const targetElement = findAnchorTarget();
+function scrollToAnchor() {
+    const targetElement = findAnchorTarget();
+    if (!targetElement) return;
 
-        if (targetElement) {
-            await new Promise(resolve => setTimeout(resolve, 100));
+    // Scroll within the #main container, not the window
+    setTimeout(() => {
+        const mainContainer = document.getElementById('main');
+        const containerRect = mainContainer.getBoundingClientRect();
+        const targetRect = targetElement.getBoundingClientRect();
 
-            // Scroll within the #main container, not the window
-            const mainContainer = document.getElementById('main');
-            const containerRect = mainContainer.getBoundingClientRect();
-            const targetRect = targetElement.getBoundingClientRect();
+        // Calculate the scroll position: current scroll + target position relative to container
+        const scrollTo = mainContainer.scrollTop + (targetRect.top - containerRect.top) - 20; // 20px offset from top
 
-            // Calculate the scroll position: current scroll + target position relative to container
-            const scrollTo = mainContainer.scrollTop + (targetRect.top - containerRect.top) - 20; // 20px offset from top
+        // Smooth scroll within the container
+        mainContainer.scrollTo({ top: scrollTo, behavior: 'smooth' });
 
-            // Smooth scroll within the container
-            mainContainer.scrollTo({ top: scrollTo, behavior: 'smooth' });
-
-            // Add a temporary highlight to show where we scrolled
-            targetElement.style.backgroundColor = 'rgba(52, 152, 219, 0.2)';
-            setTimeout(() => {
-                targetElement.style.backgroundColor = '';
-            }, 2000);
-        }
-    }
+        // Add a temporary highlight to show where we scrolled
+        targetElement.style.backgroundColor = 'rgba(52, 152, 219, 0.2)';
+        setTimeout(() => {
+            targetElement.style.backgroundColor = '';
+        }, 2000);
+    }, 100);
 }
 
 function scrollSidebarToActive() {
@@ -286,13 +258,9 @@ updateActiveTOCItem();
 
 // Call scrollToAnchor when the page loads. Without an anchor the scroll-spy may
 // already be tracking the restored position, so leave the TOC to it.
-async function jumpToLinkedAnchor() {
-    await pageLoaded;
-    if (!window.location.hash || (latestJump && latestJump.kind !== 'anchor')) return;
-    updateActiveTOCItem();
-    await scrollToAnchor();
-}
-const anchorJump = jumpToLinkedAnchor();
+pageLoaded.then(() => {
+    if (window.location.hash) jumpToAnchor();
+});
 
 // Also call scrollToAnchor when navigating within the same page (hash changes)
 window.addEventListener('hashchange', jumpToAnchor);
@@ -1930,12 +1898,8 @@ document.addEventListener('touchend', handleOutsideInteraction);
 
 const highlightsReady = loadHighlights();
 // Jumping to one waits for load: images above it would shift the target.
-async function jumpToLinkedHighlight() {
-    await pageLoaded;
-    await highlightsReady;
-    if (!latestJump) scrollToHighlightFromHash();
-}
-const highlightJump = jumpToLinkedHighlight();
+Promise.all([highlightsReady, pageLoaded]).then(scrollToHighlightFromHash)
+    .catch(error => console.error('Failed to open the linked highlight:', error));
 
 // ===== READING PROGRESS TRACKING =====
 const totalChapters = READER.totalChapters;
@@ -1989,6 +1953,9 @@ function requestProgressUpdate() {
 // be saved: the position isn't the reader's yet, or missing images make the chapter
 // so short that its end looks reached (which marks the book completed for good).
 let scrollRestored = false;
+// Missing notes make it look shorter too, see saveProgress
+let notesPending = true;
+highlightsReady.then(() => { notesPending = false; });
 
 function scrollToPercent(percent) {
     const main = document.getElementById('main');
@@ -2023,87 +1990,11 @@ function canShowBeforeLoad() {
 async function loadSavedProgress() {
     try {
         const response = await fetch(`${READER.root}/api/books/${bookId}/progress`, UNCACHED);
-        if (response.ok) return await response.json();
+        return await response.json();
     } catch (err) {
-        console.error('Failed to load reading progress:', err);
+        console.error('Failed to restore scroll position:', err);
+        return null;
     }
-    // The page's own copy may be older than where the reader has scrolled to by now
-    return getScrollLayout().top > 2 ? null : READER.savedProgress;
-}
-
-// Resolves when the smooth scroll of a jump has landed, or there was nothing to scroll.
-function scrollSettled() {
-    return new Promise(resolve => {
-        const main = document.getElementById('main');
-        let lastTop = main.scrollTop;
-        const timer = setInterval(() => {
-            if (main.scrollTop === lastTop) finish();
-            lastTop = main.scrollTop;
-        }, 150);
-        const finish = () => {
-            clearInterval(timer);
-            main.removeEventListener('scrollend', finish);
-            resolve();
-        };
-        main.addEventListener('scrollend', finish);
-    });
-}
-
-// The jump this page's URL asks for, or null to resume the saved position. Each
-// link waits only for what it targets.
-function findLinkJump({ search, highlight, anchor }) {
-    if (new URLSearchParams(window.location.search).has('search')) return search;
-    if (window.location.hash.startsWith('#highlight-')) return highlight;
-    return window.location.hash ? anchor : null;
-}
-
-// Without elastic overscroll, which goes past either end and comes back by itself.
-function getScrollLayout() {
-    const main = document.getElementById('main');
-    const range = main.scrollHeight - main.clientHeight;
-    return { top: Math.max(0, Math.min(range, main.scrollTop)), range };
-}
-
-// The reader scrolling before `pending` settles supersedes what is waiting for it.
-function yieldToScrolling(pending) {
-    const mainContainer = document.getElementById('main');
-    const { top } = getScrollLayout();
-    const onScroll = () => {
-        const moved = Math.abs(getScrollLayout().top - top) > 2;
-        if (moved && !latestJump) startReaderJump('scroll');
-    };
-    mainContainer.addEventListener('scroll', onScroll, { passive: true });
-    pending.then(() => mainContainer.removeEventListener('scroll', onScroll));
-}
-
-// `linkJump` settles once the page has started scrolling to its target.
-async function openLink(linkJump) {
-    const jumped = linkJump.catch(err => console.error('Failed to open the linked position:', err));
-    // The browser scrolls to an anchor by itself, so then scrolling says nothing
-    const hasAnchor = /^#(?!highlight-)/.test(window.location.hash);
-    if (!hasAnchor) yieldToScrolling(jumped);
-
-    // A stalled request may not block saving for good
-    const timeout = pageLoaded.then(() => new Promise(resolve => setTimeout(resolve, 5000)));
-    await Promise.race([jumped, openingSuperseded, timeout]);
-}
-
-async function restoreSavedPosition() {
-    let progress = READER.savedProgress;
-    if (!canShowBeforeLoad()) {
-        await pageLoaded;
-        const request = loadSavedProgress();
-        yieldToScrolling(request);
-        progress = await Promise.race([request, openingSuperseded]);
-    }
-    if (latestJump || !isSavedHere(progress)) return;
-
-    // Notes make the chapter longer, so its percentages are off without them. But don't
-    // wait long if they are late.
-    const notesShown = Promise.race([highlightsReady, new Promise(resolve => setTimeout(resolve, 1000))]);
-    yieldToScrolling(notesShown);
-    await Promise.race([notesShown, openingSuperseded]);
-    if (!latestJump) scrollToPercent(progress.scroll_percent);
 }
 
 // Only restore if we're on the same chapter that was saved
@@ -2111,14 +2002,22 @@ function isSavedHere(progress) {
     return progress?.chapter_index === chapterIndex && progress.scroll_percent > 0.01;
 }
 
-async function restoreScrollPosition(linkJump) {
-    await (linkJump ? openLink(linkJump) : restoreSavedPosition());
-    await pageLoaded;
-    // Wait for a jump to land. A reader scrolling by hand is already where they want to be.
-    if (latestJump ? latestJump.kind !== 'scroll' : linkJump) {
-        await anchorJump; // repeats an anchor jump made before the images were in
-        await scrollSettled();
+async function restoreScrollPosition() {
+    // Don't restore if the URL targets a specific spot: a TOC/highlight anchor or a search hit
+    const isLink = window.location.hash || new URLSearchParams(window.location.search).has('search');
+    if (!isLink && canShowBeforeLoad()) {
+        await highlightsReady; // notes make the chapter longer
+        if (isSavedHere(READER.savedProgress)) scrollToPercent(READER.savedProgress.scroll_percent);
+    } else if (!isLink) {
+        await pageLoaded;
+        const progress = await loadSavedProgress();
+        if (isSavedHere(progress)) {
+            // Small delay to ensure content is fully rendered
+            await new Promise(resolve => setTimeout(resolve, 100));
+            scrollToPercent(progress.scroll_percent);
+        }
     }
+    await pageLoaded;
     scrollRestored = true;
 }
 
@@ -2137,6 +2036,11 @@ let inFlightSave = null;
 
 function saveProgress(finalSave = false) {
     if (!scrollRestored) return;
+    // This would mark the book completed for good, but maybe its end only looks reached.
+    if (notesPending && overallPercentFor(getScrollPercent()) >= 100) {
+        highlightsReady.then(() => saveProgress());
+        return;
+    }
     const url = `${READER.root}/api/books/${bookId}/progress`;
     const body = progressPayload();
     if (body === lastSavedProgress) return;
@@ -2374,7 +2278,7 @@ function markCurrentMatch() {
     return spans[0] || null;
 }
 
-function scrollToCurrentMatch(opening = false) {
+function scrollToCurrentMatch() {
     const match = markCurrentMatch();
     if (!match) return;
 
@@ -2392,7 +2296,6 @@ function scrollToCurrentMatch(opening = false) {
     } else {
         top = main.scrollTop + rect.top - (main.clientHeight - rect.height) / 2;
     }
-    if (canScrollTo(top) && !opening) startReaderJump('search');
 
     if (useHighlightAPI) main.scrollTo({ top, behavior: 'smooth' });
     // Native, so it also scrolls code listings and tables the match is inside
@@ -2407,9 +2310,7 @@ function refreshSearchMatches() {
 }
 
 // ---- Cross-chapter search via server ----
-// `opening`: for the page's own URL rather than a request made on the page.
-async function performSearch(query, opening = false) {
-    const jumpBefore = latestJump;
+async function performSearch(query) {
     clearInChapterHighlights();
     searchRanges = [];
     searchCurrentIndex = -1;
@@ -2464,10 +2365,7 @@ async function performSearch(query, opening = false) {
             searchCurrentIndex = firstLocal >= 0 ? firstLocal : 0;
             updateSearchUI();
             highlightActiveResult();
-            if (!opening) {
-                markCurrentMatch();
-                if (latestJump === jumpBefore) scrollToCurrentMatch();
-            }
+            scrollToCurrentMatch();
         } else {
             updateSearchUI();
         }
@@ -2592,23 +2490,23 @@ async function restoreSearch() {
         document.getElementById('searchInput').value = query;
         // Small delay to let chapter content render
         await new Promise(resolve => setTimeout(resolve, 200));
-        await performSearch(query, true);
+        await performSearch(query);
         const si = parseInt(params.get('si'));
         if (!isNaN(si) && si < flatResults.length) {
             searchCurrentIndex = si;
             updateSearchUI();
             highlightActiveResult();
+            scrollToCurrentMatch();
         }
-        markCurrentMatch();
-        if (!latestJump) scrollToCurrentMatch(true);
     }
 }
 
+restoreSearch();
+
 // ===== OPEN AT THE RIGHT POSITION =====
-const linkJump = findLinkJump({ search: restoreSearch(), highlight: highlightJump, anchor: anchorJump });
 // Record the opened chapter once its position is restored, so it is never saved as 0%.
 function saveOpenedChapter() {
     setTimeout(saveProgress, 200);
     setTimeout(saveProgress, 2000); // again if that failed; otherwise it sends nothing
 }
-restoreScrollPosition(linkJump).then(saveOpenedChapter);
+restoreScrollPosition().then(saveOpenedChapter);
