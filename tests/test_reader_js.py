@@ -19,7 +19,7 @@ FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "fin
              "scrollToCurrentMatch", "jumpToAnchor", "scrollToAnchor",
              "performSearch", "restoreSearch", "decodeEscapes", "findAnchorTarget", "findAndGo",
              "loadHighlights", "fetchHighlights", "newestHighlightAt", "addHighlightMarkListeners", "createHighlightInstant", "upsertLoadedHighlight", "findHighlightById",
-             "removeHighlightLocally", "normalizeHighlightTags"]
+             "removeHighlightLocally", "saveInlineNoteToServer", "normalizeHighlightTags"]
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
 
@@ -81,6 +81,7 @@ function restore(paragraphs, highlights) {
 FAKE_PROGRESS_PAGE = """
 const READER = { root: '', chapterIndex: 0 }, bookId = 'b', chapterIndex = 0;
 let totalChapters = 1;
+let highlightChanges = 0;
 let scrollRestored = true, lastSavedProgress = null, inFlightSave = null, timesHidden = 0;
 let position = 0.1, beaconAccepts = true;
 const UNCACHED = { cache: 'no-store' };
@@ -818,8 +819,9 @@ def test_picking_the_current_section_again_jumps_again(href, anchor):
 # `listed` answers the request for the chapter's highlights.
 HIGHLIGHTS = """
     globalThis.loadedHighlights = []; globalThis.crossChapterResults = null;
-    const marks = [], suggest = [];
+    const marks = [], suggest = [], metadata = {};
     globalThis.applyHighlightsToDOM = highlights => marks.push(...highlights.map(h => [h.id, h.note, h.tags]));
+    globalThis.updateHighlightMarkMetadata = ({ id, note }) => { metadata[id] = note; };
     globalThis.renderBulkTagSuggestions = () => suggest.push(loadedHighlights.length);
     const listed = (...highlights) => respond(0, true, false, { highlights })"""
 
@@ -853,22 +855,64 @@ def test_highlights_are_requested_once_more_if_that_fails_or_stalls(failure):
     assert open_chapter(f"{steps}; await disconnect(1)", "[sent.length, marks]") == [2, []]
 
 
-# A highlight is created while the current ones are requested.
+# `create` makes a highlight, which `created` confirms as the nth request; `asked` answers the nth
+# request for all of them.
+MAKING_HIGHLIGHTS = f"""{HIGHLIGHTS};
+    const old = {{ id: 'old' }}, made = {{ id: 'made', note: '' }};
+    Object.assign(globalThis, {{
+        currentSelection: {{ range: {{}}, text: 'made' }}, chapterHref: '', lastHighlightId: null,
+        getRangeOffsets: () => null, showUndoToast() {{}}, hideUndoToast() {{}}, applyHighlightToRange: (range, id) => marks.push([id]),
+    }});
+    window.getSelection = () => ({{ removeAllRanges() {{}} }});
+    const create = () => createHighlightInstant({{}});
+    const created = n => respond(n, true, false, {{ success: true, highlight: made }});
+    const noted = (n, note) => respond(n, true, false, {{ success: true, highlight: {{ ...made, note }} }});
+    const asked = (n, ...highlights) => respond(n, true, false, {{ highlights }});
+    const note = () => findHighlightById('made')?.note"""
+
+
 @pytest.mark.parametrize("answers", [
-    "await created(); await listed(old, made)", "await created(); await listed(old)", "await listed(old, made); await created()",
+    # The first answer may be from before it was made, so they are requested again.
+    "await created(1); await asked(0, old, made); await asked(2, old, made)",
+    "await created(1); await asked(0, old); await asked(2, old, made)",
+    "await asked(0, old, made); await created(1)",
 ])
 def test_a_highlight_made_while_loading_is_shown_once(answers):
-    steps = f"""{HIGHLIGHTS};
-        const old = {{ id: 'old' }}, made = {{ id: 'made' }};
-        Object.assign(globalThis, {{
-            currentSelection: {{ range: {{}}, text: 'made' }}, chapterHref: '', lastHighlightId: null,
-            getRangeOffsets: () => null, showUndoToast() {{}}, hideUndoToast() {{}}, applyHighlightToRange: (range, id) => marks.push([id]),
-        }});
-        window.getSelection = () => ({{ removeAllRanges() {{}} }});
-        const created = () => respond(1, true, false, {{ success: true, highlight: made }});
-        loadHighlights(); await load(); createHighlightInstant({{}}); {answers}"""
+    steps = f"{MAKING_HIGHLIGHTS}; loadHighlights(); await load(); create(); {answers}"
     assert open_chapter(steps, "[marks.map(m => m[0]).sort(), loadedHighlights.map(h => h.id).sort()]") \
         == [["made", "old"], ["made", "old"]]
+
+
+# "made" is created (request 0) before load and its note is saved around the request for all.
+@pytest.mark.parametrize("answers, seen", [
+    # Its save is confirmed after the list that has it, or that is from before it.
+    ("saveInlineNoteToServer('made', 'n'); await load(); await asked(2, { ...made, note: 'n' }); seen.push(note()); await noted(1, 'n')", ["n"]),
+    ("saveInlineNoteToServer('made', 'n'); await load(); await asked(2, made); seen.push(note()); await noted(1, 'n')", [""]),
+    # Confirmed first: an old list is not used,
+    ("saveInlineNoteToServer('made', 'n'); await load(); await noted(1, 'n'); await asked(2, made); seen.push(note()); await asked(3, { ...made, note: 'n' })", ["n"]),
+    ("await load(); saveInlineNoteToServer('made', 'n'); await noted(2, 'n'); await asked(1, made); seen.push(note()); await asked(3, { ...made, note: 'n' })", ["n"]),
+    # nor does an earlier save hide a later one that is still to be confirmed.
+    ("""await load(); saveInlineNoteToServer('made', 'first'); await noted(2, 'first'); saveInlineNoteToServer('made', 'n');
+        await asked(1, made); await asked(4, { ...made, note: 'n' }); seen.push(note()); await noted(3, 'n')""", ["n"]),
+])
+def test_a_note_saved_while_highlights_load_is_kept(answers, seen):
+    # Editing it again starts from this note, and closing the editor saves that.
+    steps = f"{MAKING_HIGHLIGHTS}; const seen = []; loadHighlights(); create(); await created(0); {answers}"
+    assert open_chapter(steps, "[seen, note(), metadata.made, marks]") == [seen, "n", "n", [["made"]]]
+
+
+def test_a_late_confirmation_of_a_highlight_does_not_undo_its_note():
+    steps = f"""{MAKING_HIGHLIGHTS}; loadHighlights(); await load(); create(); await asked(0, made);
+        saveInlineNoteToServer('made', 'n'); await noted(2, 'n'); await created(1)"""
+    assert open_chapter(steps, "[note(), marks.length]") == ["n", 1]
+
+
+def test_a_highlight_removed_while_highlights_load_stays_away():
+    steps = f"""{MAKING_HIGHLIGHTS}; Object.assign(globalThis, {{ removeInlineNote() {{}}, unwrapHighlightMarks() {{}},
+            selectedHighlightIds: new Set(), currentHighlightId: null, updateBulkHighlightToolbar() {{}} }});
+        loadHighlights(); create(); await created(0); await load(); removeHighlightLocally('made');
+        await asked(1, old, made); await asked(2, old)"""
+    assert open_chapter(steps, "[loadedHighlights.map(h => h.id), marks.map(m => m[0])]") == [["old"], ["made", "old"]]
 
 
 @pytest.mark.parametrize("highlights, refreshes", [("", 0), ("{ id: 'a' }", 1)])

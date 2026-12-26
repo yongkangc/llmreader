@@ -12,6 +12,7 @@ const UNCACHED = { cache: 'no-store' };
 let currentSelection = null;
 let currentHighlightId = null;
 let loadedHighlights = [];
+let highlightChanges = 0; // made on this page and confirmed by the server
 // Helper to map TOC filenames to Spine Indices
 // Pass the spine data from python to JS
 const spineMap = READER.spineMap;
@@ -823,6 +824,7 @@ function findHighlightById(highlightId) {
 }
 
 function upsertLoadedHighlight(highlight) {
+    highlightChanges++;
     const normalizedHighlight = {
         ...highlight,
         note: highlight.note || '',
@@ -957,6 +959,7 @@ function unwrapHighlightMarks(highlightId) {
 }
 
 function removeHighlightLocally(highlightId) {
+    highlightChanges++;
     removeInlineNote(highlightId);
     unwrapHighlightMarks(highlightId);
 
@@ -1012,23 +1015,31 @@ async function fetchHighlights(timeout) {
 async function loadHighlights() {
     try {
         await pageLoaded;
-        const highlights = await fetchHighlights(5000).catch(error => {
-            console.error('Failed to load highlights, trying again:', error);
-            return fetchHighlights();
-        });
+        let highlights, changesBefore;
+        do { // again if something was changed here meanwhile: the answer may be from before that
+            changesBefore = highlightChanges;
+            highlights = await fetchHighlights(5000).catch(error => {
+                console.error('Failed to load highlights, trying again:', error);
+                return fetchHighlights();
+            });
+        } while (highlightChanges !== changesBefore);
 
-        // Without those made on this page in the meantime, which are shown already
-        const savedHighlights = highlights
-            .filter(highlight => !findHighlightById(highlight.id))
-            .map(highlight => ({
-                ...highlight,
-                note: highlight.note || '',
-                tags: normalizeHighlightTags(highlight.tags || [])
-            }));
-        loadedHighlights = [...savedHighlights, ...loadedHighlights];
+        const savedHighlights = highlights.map(highlight => ({
+            ...highlight,
+            note: highlight.note || '',
+            tags: normalizeHighlightTags(highlight.tags || [])
+        }));
+        // Those made on this page are marked already, but may have been edited since
+        const newHighlights = savedHighlights.filter(highlight => !findHighlightById(highlight.id));
+        const editedHighlights = savedHighlights.filter(highlight => findHighlightById(highlight.id));
+        loadedHighlights = [
+            ...newHighlights,
+            ...loadedHighlights.map(known => editedHighlights.find(({ id }) => id === known.id) || known)
+        ];
+        editedHighlights.forEach(updateHighlightMarkMetadata);
 
-        applyHighlightsToDOM(savedHighlights);
-        if (savedHighlights.length > 0) refreshSearchMatches();
+        applyHighlightsToDOM(newHighlights);
+        if (newHighlights.length > 0) refreshSearchMatches();
         renderBulkTagSuggestions();
     } catch (error) {
         console.error('Failed to load highlights:', error);
@@ -1409,11 +1420,12 @@ async function createHighlightInstant(selectionRect) {
         if (result.success) {
             // Apply highlight to DOM
             try {
-                // The highlights requested after load may have included it already
-                const isMarked = Boolean(findHighlightById(result.highlight.id));
-                const createdHighlight = upsertLoadedHighlight(result.highlight);
+                // The highlights requested after load may have included it already, and it may
+                // have been edited since
+                const markedHighlight = findHighlightById(result.highlight.id);
+                const createdHighlight = markedHighlight || upsertLoadedHighlight(result.highlight);
 
-                if (!isMarked) {
+                if (!markedHighlight) {
                     // Marks and search matches changed in the meantime can break the range
                     const isIntact = range.toString() === rangeText || !rangeOffsets;
                     const currentRange = isIntact ? range : createRangeFromOffsets(rangeOffsets);

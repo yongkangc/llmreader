@@ -169,6 +169,20 @@ def test_saving_progress_preserves_other_books_records(library):
     assert stored == others
 
 
+@pytest.mark.parametrize("stored, chapters", [
+    (False, []), (True, []), ("0", []), (None, []), ([0], []), (0, [0]), (1, [1]), (1.0, [1]),
+])
+def test_only_numbers_are_chapter_indices(library, stored, chapters):
+    # As compared in the browser before: false is not 0.
+    client, tmp = library
+    make_book(tmp / "i_data", ["one", "two"])
+    created = client.post("/api/books/i_data/highlights", json={"text": "one", "chapter_index": stored, "note": "n"})
+    assert created.status_code == 200
+    listed = [i for i in range(2) if client.get(f"/api/books/i_data/highlights?chapter_index={i}").json()["highlights"]]
+    assert listed == [i for i in range(2) if page_has_notes(client, f"/read/i_data/{i}")] == chapters
+    assert len(client.get("/api/books/i_data/highlights").json()["highlights"]) == 1
+
+
 def page_has_notes(client, url):
     page = client.get(url)
     assert page.status_code == 200

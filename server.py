@@ -1375,11 +1375,10 @@ async def get_all_highlights():
 
 def chapter_highlights(book_id: str, chapter_index: Optional[int] = None) -> List[Dict[str, Any]]:
     """A book's highlights as the reader page expects them, optionally limited to one chapter."""
-    return [
-        hydrate_highlight_record(hl)
-        for hl in read_book_highlights(book_id)
-        if chapter_index is None or hl.get("chapter_index") == chapter_index
-    ]
+    def is_wanted(value: Any) -> bool:
+        return chapter_index is None or (value == chapter_index and not isinstance(value, bool))  # False == 0
+
+    return [hydrate_highlight_record(hl) for hl in read_book_highlights(book_id) if is_wanted(hl.get("chapter_index"))]
 
 
 @app.get("/api/books/{book_id}/highlights")
