@@ -11,8 +11,9 @@ SCRIPT = Path(__file__).resolve().parents[1] / "static" / "reader-page.js"
 FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "findActiveSection",
              "progressPayload", "saveProgress", "saveReopenedPage", "applyPinnedScroll",
              "pinScrollUntilSettled", "loadSavedProgress", "scrollSettled", "restoreScrollPosition",
-             "trackScrollRatio", "keepPositionOnResize", "cameFromSameBook", "findLinkJump",
-             "setupTocScrollSpy"]
+             "trackScrollRatio", "keepPositionOnResize", "cameFromOutsideBook", "findLinkJump",
+             "setupTocScrollSpy", "releasePinnedScroll", "collectSearchRuns", "highlightInChapter",
+             "clearInChapterHighlights", "markCurrentMatch", "scrollToCurrentMatch", "refreshSearchMatches"]
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
 
@@ -74,7 +75,7 @@ function restore(paragraphs, highlights) {
 FAKE_PROGRESS_PAGE = """
 const READER = { root: '', savedProgress: { chapter_index: 0, scroll_percent: 0.2 } }, bookId = 'b', chapterIndex = 0, totalChapters = 1;
 let scrollRestored = true, pinnedPercent = null, lastSavedProgress = null, inFlightSave = null;
-let position = 0.1, beaconAccepts = true, pinnedLayout = null;
+let position = 0.1, beaconAccepts = true, pinnedLayout = null, releasePin = null;
 const sent = [], requests = [];
 console.error = () => {};
 const getScrollPercent = () => position ?? main.scrollTop / (main.scrollHeight - main.clientHeight);
@@ -213,7 +214,7 @@ globalThis.ResizeObserver = class {
     disconnect() { resizers.delete(this.f); }
 };
 const growTo = height => { main.scrollHeight = height; resizers.forEach(f => f()); emit('scroll'); };
-const document = { getElementById: () => main, wasDiscarded: false, referrer: '' };
+const document = { getElementById: () => main, wasDiscarded: false, referrer: 'https://host/x/' };
 let navigationType = 'navigate';
 Object.defineProperty(globalThis, 'performance', { value: { getEntriesByType: () => [{ type: navigationType }] } });
 const window = { location: { hash: '', search: '', href: 'https://host/x/read/b%20k/0?search=a#s' } };
@@ -248,6 +249,7 @@ def test_arriving_from_outside_the_book_needs_no_request(referrer):
 @pytest.mark.parametrize("setup", [
     "document.referrer = 'https://host/x/read/b%20k/0?search=a&si=2'",
     "document.referrer = 'https://host/x/read/b%20k/7'",
+    "document.referrer = ''",  # a bookmark opened over a page of this book looks like this
     "navigationType = 'reload'", "navigationType = 'back_forward'", "document.wasDiscarded = true",
 ])
 def test_reload_and_reused_pages_restore_the_servers_position(setup):
@@ -311,10 +313,10 @@ def test_failed_jump_does_not_block_saving():
     assert open_chapter(steps, "scrollRestored") is True
 
 
-@pytest.mark.parametrize("referrer, expected", [("https://host/x/read/100%/1", True), ("https://host/x/", False)])
+@pytest.mark.parametrize("referrer, expected", [("https://host/x/read/100%/1", False), ("https://host/x/", True)])
 def test_book_names_that_are_not_valid_url_escapes(referrer, expected):
     steps = f"window.location.href = 'https://host/x/read/100%/0'; document.referrer = '{referrer}'"
-    assert open_chapter(steps, "cameFromSameBook()") is expected
+    assert open_chapter(steps, "cameFromOutsideBook()") is expected
 
 
 def test_jump_settles_without_scrollend_once_the_position_is_still():
@@ -363,3 +365,118 @@ def test_resize_keeps_the_scrolled_ratio():
         keepPositionOnResize(); keepPositionOnResize(); // resize and orientation events both fire
         main.scrollHeight = 2100; main.scrollTop = 0; trackScrollRatio(); nextFrame(); nextFrame()"""
     assert open_chapter(steps, "[main.scrollTop, resizing]") == [1000, False]
+
+
+def test_requested_scroll_survives_a_layout_change_from_the_same_click():
+    # Jumping to a search result also opens the results panel, which changes the scroll range.
+    steps = """await restoreScrollPosition(null);
+        main.scrollHeight = 1400; releasePinnedScroll(); scrollBy(5); growTo(1500); scrollBy(300)"""
+    assert open_chapter(steps, "[main.scrollTop, pinnedPercent, resizers.size]") == [505, None, 0]
+
+
+# `tree` nests [name, ...children]; strings are text nodes.
+SEARCHED_CHAPTER = """
+Text.prototype.nodeType = 3;
+Element.prototype.nodeType = 1;
+for (const type of [Text, Element]) {
+    Object.defineProperty(type.prototype, 'parentElement', { get() { return this.parentNode; } });
+}
+Element.prototype.matches = function (selectors) { return selectors.split(', ').includes(this.name); };
+Element.prototype.scrollIntoView = function () { sent.push(['scrolled to', this.children[0].data]); };
+const build = tree => {
+    if (typeof tree === 'string') return new Text(tree, null);
+    const element = new Element(tree[0]);
+    element.children = tree.slice(1).map(build);
+    element.children.forEach(child => { child.parentNode = element; });
+    return element;
+};
+const Node = { TEXT_NODE: 3 };
+const NodeFilter = { SHOW_TEXT: 4, SHOW_ELEMENT: 1, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 };
+let content, useHighlightAPI = true;
+const everything = (element = content) => element.children.flatMap(c => [c, ...(c.children ? everything(c) : [])]);
+const document = {
+    getElementById: () => content,
+    createTreeWalker(root, show, { acceptNode }) {
+        const visit = element => element.children.flatMap(child => {
+            const verdict = acceptNode(child);
+            return [...(verdict === 1 ? [child] : []), ...(verdict !== 2 && child.children ? visit(child) : [])];
+        });
+        const nodes = visit(root);
+        return { nextNode: () => nodes.shift() ?? null };
+    },
+    createRange: () => ({
+        setStart(node, offset) { this.start = [node, offset]; },
+        setEnd(node, offset) { this.end = [node, offset]; },
+        toString() {
+            const nodes = everything();
+            return nodes.slice(nodes.indexOf(this.start[0]), nodes.indexOf(this.end[0]) + 1).filter(n => n.data).map(n =>
+                n.data.slice(n === this.start[0] ? this.start[1] : 0, n === this.end[0] ? this.end[1] : undefined)).join('');
+        },
+    }),
+    createElement: () => Object.assign(new Element('i'), { dataset: {}, classList: { add() {}, remove() {} } }),
+    querySelectorAll(selector) {
+        const match = selector.match(/data-match="(\\d+)"/);
+        return match ? everything().filter(n => n.dataset && String(n.dataset.match) === match[1]) : [];
+    },
+};
+const marked = new Map();
+globalThis.CSS = { highlights: marked };
+class Highlight { constructor(...ranges) { this.ranges = ranges; } }
+let searchRanges = [], flatResults = [], searchCurrentIndex = 0, crossChapterResults = null;
+const found = () => searchRanges.map(String);
+"""
+
+
+def search_chapter(tree, query, result="found()", setup=""):
+    steps = f"content = build({json.dumps(tree)}); {setup}; highlightInChapter({json.dumps(query)})"
+    return run_js(f"(() => {{ {steps}; return {result}; }})()", SEARCHED_CHAPTER)
+
+
+MARK = "mark.highlight"
+
+
+@pytest.mark.parametrize("tree", [
+    ["p", "a silver oak tree"],
+    ["p", "a ", [MARK, "Silver"], " oak tree"],
+    ["p", "a si", [MARK, "lver"], [MARK, " o"], "ak tree"],
+    ["p", "a ", [MARK, "sil", [MARK, "ver"]], " oak tree"],
+])
+def test_search_matches_across_saved_highlights(tree):
+    assert [m.lower() for m in search_chapter(tree, "silver oak")] == ["silver oak"]
+
+
+def test_search_ignores_note_text_between_matched_words():
+    tree = ["article", [MARK, "silver"], [".inline-note", ["div", "silver oak"]], " oak"]
+    # One match, found around the note rather than in it.
+    assert search_chapter(tree, "silver oak", "searchRanges.map(r => [r.start[0].data, r.end[0].data])") \
+        == [["silver", " oak"]]
+
+
+@pytest.mark.parametrize("tree", [
+    ["article", ["p", "silver "], ["p", "oak"]],
+    ["p", "silver ", ["br"], "oak"],
+    ["p", ["b", "silver "], "oak"],
+])
+def test_search_does_not_join_separate_elements(tree):
+    assert search_chapter(tree, "silver oak") == []
+
+
+def test_search_keeps_every_match_in_order():
+    tree = ["article", ["p", "oak ", [MARK, "oa"], "k oak"], ["p", "no"], ["p", "oakoak"]]
+    assert search_chapter(tree, "oak", "searchRanges.length") == 5
+
+
+def test_search_without_the_highlight_api_wraps_and_scrolls_to_split_matches():
+    tree = ["p", "oak ", [MARK, "silver"], " oak and silver oak"]
+    setup = "useHighlightAPI = false; flatResults = [0, 1].map(localIndex => ({ chapterIndex, localIndex }))"
+    assert search_chapter(tree, "silver oak", "content.toString()", setup) \
+        == f"<p>oak <{MARK}><i>silver</i></{MARK}><i> oak</i> and <i>silver oak</i></p>"
+    result = "(searchCurrentIndex = 1, scrollToCurrentMatch(), searchCurrentIndex = 0, scrollToCurrentMatch(), sent)"
+    assert search_chapter(tree, "silver oak", result, setup) == [["scrolled to", "silver oak"], ["scrolled to", "silver"]]
+
+
+def test_matches_found_before_highlights_load_are_refreshed():
+    result = """(crossChapterResults = { query: 'silver oak' }, flatResults = [{ chapterIndex, localIndex: 0 }],
+        content = build(['p', 'a ', ['mark.highlight', 'silver'], ' oak']), refreshSearchMatches(),
+        [found(), marked.get('search-current').ranges.map(String)])"""
+    assert search_chapter(["p", "a silver oak"], "silver oak", result) == [["silver oak"], ["silver oak"]]

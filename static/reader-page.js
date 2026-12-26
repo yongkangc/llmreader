@@ -71,6 +71,7 @@ async function scrollToAnchor() {
             const scrollTo = mainContainer.scrollTop + (targetRect.top - containerRect.top) - 20; // 20px offset from top
 
             // Smooth scroll within the container
+            releasePinnedScroll();
             mainContainer.scrollTo({
                 top: scrollTo,
                 behavior: 'smooth'
@@ -698,6 +699,8 @@ document.addEventListener('keydown', function(e) {
         return;
     }
 
+    if (['ArrowUp', 'ArrowDown', ' ', 'PageUp', 'PageDown', 'Home', 'End'].includes(e.key)) releasePinnedScroll();
+
     const mainContainer = document.getElementById('main');
     const scrollAmount = window.innerHeight * 0.8; // Scroll 80% of viewport height
     const scrollBehavior = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
@@ -967,6 +970,7 @@ async function loadHighlights() {
             }));
 
         applyHighlightsToDOM(loadedHighlights);
+        refreshSearchMatches();
         renderBulkTagSuggestions();
     } catch (error) {
         console.error('Failed to load highlights:', error);
@@ -1673,6 +1677,7 @@ function toggleNoteEditor() {
     openInlineEditor(noteEl, highlightId);
 
     // Scroll to make the editor visible
+    releasePinnedScroll();
     noteEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
@@ -1875,6 +1880,13 @@ let scrollRestored = false;
 // height; null once something else scrolls or the layout is final.
 let pinnedPercent = null;
 let pinnedLayout = null; // where the last pinned scroll landed, and in what scroll range
+let releasePin = null;
+
+// Call before scrolling the reader somewhere on their request: the same click may
+// also change the layout, which would otherwise put the pinned position back.
+function releasePinnedScroll() {
+    releasePin?.();
+}
 
 function applyPinnedScroll() {
     if (pinnedPercent === null) return;
@@ -1889,8 +1901,9 @@ function applyPinnedScroll() {
 function pinScrollUntilSettled(percent) {
     const mainContainer = document.getElementById('main');
     const observer = new ResizeObserver(applyPinnedScroll);
-    const release = () => {
+    releasePin = () => {
         pinnedPercent = null;
+        releasePin = null;
         observer.disconnect();
         mainContainer.removeEventListener('scroll', onScroll);
     };
@@ -1899,7 +1912,7 @@ function pinScrollUntilSettled(percent) {
     const onScroll = () => {
         const range = mainContainer.scrollHeight - mainContainer.clientHeight;
         if (range !== pinnedLayout.range) applyPinnedScroll(); // the layout moved, not the reader
-        else if (Math.abs(mainContainer.scrollTop - pinnedLayout.top) > 2) release();
+        else if (Math.abs(mainContainer.scrollTop - pinnedLayout.top) > 2) releasePinnedScroll();
     };
 
     pinnedPercent = percent;
@@ -1909,28 +1922,29 @@ function pinScrollUntilSettled(percent) {
     mainContainer.addEventListener('scroll', onScroll, { passive: true });
     Promise.all([highlightsReady, pageLoaded]).then(() => {
         applyPinnedScroll();
-        release();
+        releasePinnedScroll();
     });
 }
 
-// Whether this page was opened from another page of the same book.
-function cameFromSameBook() {
+// Whether this page was opened from somewhere other than this book, e.g. the library.
+// No referrer (bookmarks, typed URLs) could be either, so it doesn't count.
+function cameFromOutsideBook() {
     if (!document.referrer) return false;
     // Reader URLs are {root}/read/{book}/{chapter}, so siblings share a directory.
     const bookUrl = url => {
         const { href } = new URL('.', url);
         try { return decodeURI(href); } catch (e) { return href; } // e.g. a bare % in the name
     };
-    return bookUrl(document.referrer) === bookUrl(window.location.href);
+    return bookUrl(document.referrer) !== bookUrl(window.location.href);
 }
 
-// The position rendered into the page is current when arriving from elsewhere, e.g.
-// the library. Coming from this book (or a reload of it) the page can be rendered
-// before the outgoing one's last save arrives, and back/forward or restored tabs
-// may reuse old HTML, so those ask the server.
+// The position rendered into the page is current when arriving from elsewhere. Coming
+// from this book (or a reload of it) the page can be rendered before the outgoing
+// one's last save arrives, and back/forward or restored tabs may reuse old HTML, so
+// those ask the server.
 async function loadSavedProgress() {
     const navigation = performance.getEntriesByType('navigation')[0];
-    const isRendered = navigation?.type === 'navigate' && !document.wasDiscarded && !cameFromSameBook();
+    const isRendered = navigation?.type === 'navigate' && !document.wasDiscarded && cameFromOutsideBook();
     if (isRendered) return READER.savedProgress;
     try {
         const response = await fetch(`${READER.root}/api/books/${bookId}/progress`);
@@ -2120,50 +2134,72 @@ function updateSearchUI() {
 }
 
 // ---- In-chapter highlighting (CSS Highlight API with DOM fallback) ----
+
+// The chapter's text as runs of adjacent text nodes, each indexed like buildTextIndex.
+// Saved highlights and their notes don't interrupt a run; any other element does.
+function collectSearchRuns(content) {
+    const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+        acceptNode(node) {
+            if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+            if (node.matches('.inline-note, script, style')) return NodeFilter.FILTER_REJECT;
+            return node.matches('mark.highlight') ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_ACCEPT;
+        }
+    });
+
+    const runs = [];
+    let run = null;
+    let runParent = null;
+    let node;
+    while (node = walker.nextNode()) {
+        if (node.nodeType !== Node.TEXT_NODE) {
+            run = null;
+            continue;
+        }
+        let parent = node.parentElement;
+        while (parent.matches('mark.highlight')) parent = parent.parentElement;
+        if (!run || parent !== runParent) {
+            run = [];
+            runs.push(run);
+            runParent = parent;
+        }
+        const previous = run[run.length - 1];
+        run.push({ node, start: previous ? previous.start + previous.node.length : 0 });
+    }
+    return runs;
+}
+
 function highlightInChapter(query) {
     clearInChapterHighlights();
     searchRanges = [];
     if (!query || query.length < 2) return;
 
-    const content = document.getElementById('chapterContent');
-    const treeWalker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, {
-        acceptNode(node) {
-            const p = node.parentElement;
-            if (p && (p.closest('.inline-note') || p.closest('.search-container') || p.closest('.highlight-popup') || p.closest('.note-editor') || p.tagName === 'SCRIPT' || p.tagName === 'STYLE')) {
-                return NodeFilter.FILTER_REJECT;
-            }
-            return NodeFilter.FILTER_ACCEPT;
-        }
-    });
-
     const qLower = query.toLowerCase();
-    const nodes = [];
-    while (treeWalker.nextNode()) nodes.push(treeWalker.currentNode);
-
-    for (const node of nodes) {
-        const textLower = node.textContent.toLowerCase();
+    for (const run of collectSearchRuns(document.getElementById('chapterContent'))) {
+        const textLower = run.map(entry => entry.node.data.toLowerCase()).join('');
         let idx = 0;
         while ((idx = textLower.indexOf(qLower, idx)) !== -1) {
+            const end = idx + query.length;
+            const first = run[findTextEntry(run, idx)];
+            const last = run[findTextEntry(run, end - 1)];
             const range = document.createRange();
-            range.setStart(node, idx);
-            range.setEnd(node, idx + query.length);
+            range.setStart(first.node, idx - first.start);
+            range.setEnd(last.node, end - last.start);
+            if (!useHighlightAPI) {
+                // DOM fallback: wrap the match, in one span per text node it covers
+                const matchIndex = searchRanges.length;
+                wrapIndexedText(run, idx, end, () => {
+                    const span = document.createElement('span');
+                    span.className = 'search-match';
+                    span.dataset.match = matchIndex;
+                    return span;
+                });
+            }
             searchRanges.push(range);
-            idx += query.length;
+            idx = end;
         }
     }
 
-    if (useHighlightAPI) {
-        CSS.highlights.set('search-results', new Highlight(...searchRanges));
-    } else {
-        // DOM fallback — wrap in spans (reverse order to preserve offsets)
-        for (let i = searchRanges.length - 1; i >= 0; i--) {
-            try {
-                const span = document.createElement('span');
-                span.className = 'search-match';
-                searchRanges[i].surroundContents(span);
-            } catch(e) { /* skip cross-element ranges */ }
-        }
-    }
+    if (useHighlightAPI) CSS.highlights.set('search-results', new Highlight(...searchRanges));
 }
 
 function clearInChapterHighlights() {
@@ -2180,19 +2216,32 @@ function clearInChapterHighlights() {
     }
 }
 
-function scrollToCurrentMatch() {
-    if (searchRanges.length === 0) return;
-    // Find the local range index for the current flat result
+// Mark the selected result if it is in this chapter. Returns the Range (or, in the
+// DOM fallback, the element) to scroll to, or null.
+function markCurrentMatch() {
     const current = flatResults[searchCurrentIndex];
-    if (!current || current.chapterIndex !== chapterIndex) return;
+    if (!current || current.chapterIndex !== chapterIndex) return null;
 
-    const localIdx = current.localIndex;
-    if (localIdx < 0 || localIdx >= searchRanges.length) return;
-
+    const range = searchRanges[current.localIndex];
+    if (!range) return null;
     if (useHighlightAPI) {
-        CSS.highlights.set('search-current', new Highlight(searchRanges[localIdx]));
+        CSS.highlights.set('search-current', new Highlight(range));
+        return range;
+    }
+    document.querySelectorAll('#chapterContent .search-match.current').forEach(el => el.classList.remove('current'));
+    const spans = document.querySelectorAll(`#chapterContent .search-match[data-match="${current.localIndex}"]`);
+    spans.forEach(span => span.classList.add('current'));
+    return spans[0] || null;
+}
+
+function scrollToCurrentMatch() {
+    const match = markCurrentMatch();
+    if (!match) return;
+
+    releasePinnedScroll();
+    if (useHighlightAPI) {
         // Scroll to range
-        const rect = searchRanges[localIdx].getBoundingClientRect();
+        const rect = match.getBoundingClientRect();
         const main = document.getElementById('main');
         // Land the match in the visible area below the search bar/results panel, not under it.
         const panel = document.getElementById('searchResultsPanel');
@@ -2203,14 +2252,15 @@ function scrollToCurrentMatch() {
         const targetY = main.scrollTop + rect.top - (visibleTop + (main.clientHeight - visibleTop) / 3);
         main.scrollTo({ top: targetY, behavior: 'smooth' });
     } else {
-        // DOM fallback
-        document.querySelectorAll('#chapterContent .search-match.current').forEach(el => el.classList.remove('current'));
-        const spans = document.querySelectorAll('#chapterContent .search-match');
-        if (spans[localIdx]) {
-            spans[localIdx].classList.add('current');
-            spans[localIdx].scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
+        match.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
+}
+
+// Wrapping saved highlights moves text that existing search matches point into.
+function refreshSearchMatches() {
+    if (!crossChapterResults) return;
+    highlightInChapter(crossChapterResults.query);
+    markCurrentMatch();
 }
 
 // ---- Cross-chapter search via server ----
