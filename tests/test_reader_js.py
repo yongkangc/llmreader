@@ -10,7 +10,7 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[1] / "static" / "reader-page.js"
 FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "findActiveSection",
              "progressPayload", "saveProgress", "saveReopenedPage", "scrollToPercent",
-             "canRestoreBeforeLoad", "loadSavedProgress", "scrollSettled", "watchScrollingWhileEditing", "yieldToScrolling", "openLink", "isSavedHere",
+             "canRestoreBeforeLoad", "loadSavedProgress", "scrollSettled", "getScrollLayout", "followCaret", "yieldToScrollingWhileEditing", "yieldToScrolling", "openLink", "isSavedHere",
              "editorClosed", "restoreSavedPosition", "restoreScrollPosition",
              "trackScrollRatio", "keepPositionOnResize", "cameFromOutsideBook", "findLinkJump",
              "setupTocScrollSpy", "collectSearchRuns", "highlightInChapter",
@@ -82,7 +82,7 @@ FAKE_PROGRESS_PAGE = """
 const READER = { root: '', savedProgress: { chapter_index: 0, scroll_percent: 0.2 }, chapterIndex: 0 }, bookId = 'b', chapterIndex = 0, totalChapters = 1;
 let scrollRestored = true, highlightsSettled = true, lastSavedProgress = null, inFlightSave = null;
 let position = 0.1, beaconAccepts = true;
-let lastScrollInput = -Infinity, sectionOffsetsStale = true, activeInlineEditor = null, onEditorClosed = () => {}, latestJump = null, supersedeOpening;
+let editorLayout = null, sectionOffsetsStale = true, activeInlineEditor = null, onEditorClosed = () => {}, latestJump = null, supersedeOpening;
 const openingSuperseded = new Promise(resolve => { supersedeOpening = resolve; });
 const sent = [], requests = [];
 console.error = () => {};
@@ -130,6 +130,9 @@ def mark(name, start, end, text=""):
     (["one", "two", "three"], [mark("a", 1, 8)], "<p>o<a>ne</a></p><p><a>two</a></p><p><a>th</a>ree</p>"),
     # Offsets count UTF-16 code units, as the browser selection that created them does.
     (["\U0001F600 smile"], [mark("a", 3, 8)], "<p>\U0001F600 <a>smile</a></p>"),
+    # Fractions are dropped, as Range does, without shifting later highlights.
+    (["abcdef"], [mark("a", 1.5, 3.5), mark("b", 4, 6)], "<p>a<a>bc</a>d<b>ef</b></p>"),
+    (["abcdef"], [{"id": "a", "start_offset": 0.5, "text": "ab"}, mark("b", 2, 4)], "<p><a>ab</a><b>cd</b>ef</p>"),
     # Unsorted, and touching end to start.
     (["abcdef"], [mark("a", 3, 6), mark("b", 0, 3)], "<p><b>abc</b><a>def</a></p>"),
     # The later of two overlapping highlights is innermost, so it receives the click.
@@ -212,6 +215,7 @@ const listeners = {};
 let media = null;
 const main = {
     querySelector: () => media,
+    style: {},
     scrollTop: 0, scrollHeight: 1100, clientHeight: 100,
     // Smooth scrolls only move in animate(), and any other scroll replaces them.
     scrollTo({ top, behavior }) {
@@ -222,7 +226,7 @@ const main = {
     addEventListener(type, f) { (listeners[type] ??= []).push(f); },
     removeEventListener(type, f) { listeners[type] = (listeners[type] ?? []).filter(g => g !== f); },
 };
-const emit = (type, target = {}) => (listeners[type] ?? []).slice().forEach(f => f({ type, target }));
+const emit = type => (listeners[type] ?? []).slice().forEach(f => f());
 const animate = () => {
     if (main.animation !== null) main.scrollTop = main.animation;
     main.animation = null;
@@ -230,10 +234,9 @@ const animate = () => {
 };
 const scrollBy = delta => { main.scrollTop += delta; emit('scroll'); };
 const growTo = height => { main.scrollHeight = height; emit('scroll'); };
-const document = { getElementById: () => main, addEventListener: main.addEventListener, wasDiscarded: false, referrer: 'https://host/x/' };
+const document = { getElementById: () => main, wasDiscarded: false, referrer: 'https://host/x/' };
 let navigationType = 'navigate';
-Object.defineProperty(globalThis, 'performance', { value: { getEntriesByType: () => [{ type: navigationType }], now: () => now } });
-let now = 1000;
+Object.defineProperty(globalThis, 'performance', { value: { getEntriesByType: () => [{ type: navigationType }] } });
 const window = { location: { hash: '', search: '', href: 'https://host/x/read/b%20k/0?search=a#s' } };
 const updateReadingProgress = () => {};
 let scrollRatio = null, resizing = false, frames = [];
@@ -446,20 +449,28 @@ NOTE = """
     globalThis.autoGrowTextarea = globalThis.saveInlineNoteToServer = () => {};
     globalThis.inlineNoteSaveTimers = {};
     const makeNote = () => {
-        const classes = new Set(), parts = { value: '', addEventListener() {}, removeEventListener() {}, focus() {} };
+        const classes = new Set(), handlers = {};
+        const parts = {
+            value: '', focus() {}, removeEventListener() {},
+            addEventListener(type, f) { handlers[type] = f; },
+        };
         return {
             classList: { add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c) },
             dataset: {}, querySelector: () => parts,
+            press: () => handlers.keydown({ key: 'ArrowDown' }), type: () => handlers.input(),
+            scrollIntoView() { main.scrollTop += revealBy; }, // the scroll event comes later
         };
     };
+    let revealBy = 0;
+    globalThis.debouncedSaveInlineNote = () => {};
+    main.addEventListener('scroll', yieldToScrollingWhileEditing);
     const note = makeNote()"""
 POSITION = "respond(0, true, false, { chapter_index: 0, scroll_percent: 0.7 })"
 
 
 @pytest.mark.parametrize("before_load", [True, False])
 def test_editing_a_note_postpones_the_saved_position(before_load):
-    # Revealing the editor scrolls smoothly, so scroll events don't mean the reader left.
-    edit = "openInlineEditor(note, 'h'); scrollBy(40)"
+    edit = "revealBy = 40; openInlineEditor(note, 'h'); revealBy = 0; emit('scroll')"
     opening = f"{edit}; growTo(5100); await load()" if before_load else f"await load(); {edit}"
     steps = f"{NOTE}; media = {{}}; restoreScrollPosition(null); {opening}; await {POSITION}; saveProgress(true)"
     assert open_chapter(steps, "[main.scrollTop, sent]") == [40, [["read"]]]
@@ -471,40 +482,48 @@ def test_editing_a_note_postpones_the_saved_position(before_load):
 
 
 @pytest.mark.parametrize("before_load", [True, False])
-@pytest.mark.parametrize("input_", ["emit('wheel')", "emit('touchmove')", "emit('keydown')"])
-def test_scrolling_on_purpose_while_editing_a_note_wins(input_, before_load):
-    edit = f"openInlineEditor(note, 'h'); {input_}; now += 50; scrollBy(300); await settled()"
+@pytest.mark.parametrize("before_scrolling", ["", "note.press(); nextFrame()", "note.press(); scrollBy(40); nextFrame()"])
+def test_scrolling_while_editing_a_note_wins(before_scrolling, before_load):
+    # By any means: dragging the scrollbar gives no other events.
+    edit = f"openInlineEditor(note, 'h'); {before_scrolling}; scrollBy(300); await settled()"
     opening = f"{edit}; await load()" if before_load else f"await load(); {edit}"
-    steps = f"""{NOTE}; watchScrollingWhileEditing(); media = {{}}; restoreScrollPosition(null); {opening};
-        await {POSITION}; saveProgress(true)"""
-    assert open_chapter(steps, "sent") == [["read"], ["beacon", 0.3]]  # with the note still open
-    assert open_chapter(f"{steps}; closeInlineEditor(note, true); await settled()", "main.scrollTop") == 300
+    steps = f"{NOTE}; media = {{}}; restoreScrollPosition(null); {opening}; await {POSITION}; saveProgress(true)"
+    position = 340 if "scrollBy" in before_scrolling else 300
+    assert open_chapter(steps, "sent") == [["read"], ["beacon", position / 1000]]  # with the note still open
+    assert open_chapter(f"{steps}; closeInlineEditor(note, true); await settled()", "main.scrollTop") == position
 
 
-@pytest.mark.parametrize("before_scrolling", [
-    "",
-    "emit('keydown', { closest: () => note })",  # typing
-    "emit('wheel'); now += 2000",
-    "closeInlineEditor(note, true); emit('wheel'); openInlineEditor(note, 'h')",
+def test_scrolling_while_editing_after_the_position_arrived_wins():
+    steps = f"""{NOTE}; navigationType = 'reload'; restoreScrollPosition(null); await load();
+        openInlineEditor(note, 'h'); await {POSITION}; scrollBy(300); await settled(); saveProgress(true)"""
+    assert open_chapter(steps, "sent") == [["read"], ["beacon", 0.3]]
+
+
+@pytest.mark.parametrize("movement", [
+    "note.press(); scrollBy(40)",  # follows the caret
+    "note.type(); scrollBy(40)",
+    "note.type(); main.scrollHeight = 1120; scrollBy(40)",
+    "main.scrollHeight = 1500; scrollBy(40)",  # an image above it loaded
+    # Turning the phone puts the position back two frames later.
+    "scrollRatio = 0.04; keepPositionOnResize(); main.clientHeight = 50; emit('scroll'); nextFrame(); nextFrame(); emit('scroll')",
 ])
-def test_editor_movement_is_not_mistaken_for_scrolling(before_scrolling):
-    steps = f"""{NOTE}; watchScrollingWhileEditing(); media = {{}}; restoreScrollPosition(null);
-        openInlineEditor(note, 'h'); {before_scrolling}; scrollBy(40); await load(); await {POSITION};
-        saveProgress(true); closeInlineEditor(note, true); await settled(); saveProgress(true)"""
-    assert open_chapter(steps, "[main.scrollTop, sent]") == [700, [["read"], ["beacon", 0.7]]]
+def test_editor_movement_is_not_mistaken_for_scrolling(movement):
+    steps = f"""{NOTE}; media = {{}}; restoreScrollPosition(null); openInlineEditor(note, 'h'); {movement};
+        const movedTo = main.scrollTop; await load(); await {POSITION}; saveProgress(true);
+        closeInlineEditor(note, true); await settled(); saveProgress(true)"""
+    assert open_chapter(steps, "[movedTo > 2, getScrollPercent(), sent]") == [True, 0.7, [["read"], ["beacon", 0.7]]]
 
 
-def test_scrolling_on_purpose_while_editing_a_note_supersedes_a_pending_link():
-    steps = f"""{NOTE}; watchScrollingWhileEditing(); window.location.hash = '#highlight-x';
-        restoreScrollPosition(linkJump); await load(); openInlineEditor(note, 'h'); scrollBy(40);
-        saveProgress(true); emit('wheel'); scrollBy(260); await settled(); saveProgress(true)"""
+def test_scrolling_while_editing_a_note_supersedes_a_pending_link():
+    steps = f"""{NOTE}; window.location.hash = '#highlight-x'; restoreScrollPosition(linkJump); await load();
+        openInlineEditor(note, 'h'); saveProgress(true); scrollBy(300); await settled(); saveProgress(true)"""
     assert open_chapter(steps, "sent") == [["beacon", 0.3]]
 
 
 @pytest.mark.parametrize("saved", ["chapter_index: 1, scroll_percent: 0.7", "chapter_index: 0, scroll_percent: 0"])
 def test_editing_a_note_does_not_block_saving_with_nothing_to_restore(saved):
     steps = f"""{NOTE}; navigationType = 'reload'; restoreScrollPosition(null);
-        await load(); openInlineEditor(note, 'h'); scrollBy(100);
+        await load(); revealBy = 100; openInlineEditor(note, 'h'); emit('scroll');
         await respond(0, true, false, {{ {saved} }}); saveProgress(true)"""
     assert open_chapter(steps, "[main.scrollTop, sent]") == [100, [["read"], ["beacon", 0.1]]]
 
@@ -844,6 +863,18 @@ def test_highlights_come_with_the_page_when_it_is_fresh(navigation, expected):
         READER.highlights = [highlight('old')]; const loaded = loadHighlights();
         if (requests.length) listed(highlight('new')); await loaded"""
     assert run_js(f"(async () => {{ {steps}; return [marks, sent]; }})()", HIGHLIGHTING) == expected
+
+
+@pytest.mark.parametrize("problem", [
+    "", "await disconnect(0)", "await respond(0, false, false, { detail: 'error' })",
+])
+def test_highlights_that_cannot_be_refreshed_come_from_the_old_page(problem):
+    # "" never answers.
+    steps = f"""const wait = setTimeout; globalThis.setTimeout = (f, ms) => wait(f, ms === 3000 ? 20 : ms);
+        performance.getEntriesByType = () => [{{ type: 'back_forward' }}];
+        READER.highlights = [highlight('old', 'mine')]; const loaded = loadHighlights(); {problem}; await loaded;
+        await respond(0, true, false, {{ highlights: [highlight('late')] }})"""
+    assert run_js(f"(async () => {{ {steps}; return [marks, highlightsSettled]; }})()", HIGHLIGHTING) == [["old"], True]
 
 
 # Search responses list one local match per entry; records which index is scrolled to.

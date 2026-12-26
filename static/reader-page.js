@@ -308,6 +308,7 @@ function keepPositionOnResize() {
             const main = document.getElementById('main');
             // Instantly: a second resize during a smooth scroll would keep a halfway position.
             main.scrollTo({ top: scrollRatio * (main.scrollHeight - main.clientHeight), behavior: 'instant' });
+            editorLayout = getScrollLayout(); // not the reader scrolling
         });
     });
 }
@@ -991,9 +992,18 @@ function isFreshPage() {
     return Boolean(navigation) && navigation.type !== 'back_forward' && !document.wasDiscarded;
 }
 
+// The current highlights or, if they don't arrive soon, the ones in the old HTML.
 async function fetchHighlights() {
-    const response = await fetch(`${READER.root}/api/books/${bookId}/highlights?chapter_index=${chapterIndex}`);
-    return (await response.json()).highlights;
+    const request = fetch(`${READER.root}/api/books/${bookId}/highlights?chapter_index=${chapterIndex}`)
+        .then(response => response.json())
+        .then(data => data.highlights || Promise.reject(new Error('No highlights in the response')));
+    const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out')), 3000));
+    try {
+        return await Promise.race([request, timeout]);
+    } catch (error) {
+        console.error('Failed to refresh highlights:', error);
+        return READER.highlights;
+    }
 }
 
 // Show the chapter's highlights and notes, which come with the page
@@ -1191,10 +1201,12 @@ function resolveHighlightOffsets(index, highlight) {
     const contentLength = last ? last.start + last.node.length : 0;
 
     if (Number.isFinite(highlight.start_offset)) {
-        const start = Math.max(0, highlight.start_offset);
+        // Whole characters only: splitting text truncates offsets, and the index must agree
+        const savedStart = Math.trunc(highlight.start_offset);
+        const start = Math.max(0, savedStart);
         const end = Number.isFinite(highlight.end_offset) && highlight.end_offset > highlight.start_offset
-            ? highlight.end_offset
-            : highlight.start_offset + text.length;
+            ? Math.trunc(highlight.end_offset)
+            : savedStart + text.length;
         if (end > start && end <= contentLength) return { start, end };
     }
 
@@ -1497,6 +1509,8 @@ function hideNoteTooltip() {
 // Inline note management
 let activeInlineEditor = null; // track currently editing note
 let onEditorClosed = () => {};
+// Where the page was when it last moved by itself, or null if it may be about to
+let editorLayout = null;
 let inlineNoteSaveTimers = {}; // debounce timers per highlight
 
 function insertAfterBlock(mark, el) {
@@ -1562,7 +1576,6 @@ function openInlineEditor(noteEl, highlightId) {
 
     noteEl.classList.add('editing');
     activeInlineEditor = noteEl;
-    lastScrollInput = -Infinity; // revealing this editor isn't the scrolling before it
     // Switching notes can move sections between them without changing the chapter's height
     sectionOffsetsStale = true;
 
@@ -1570,7 +1583,7 @@ function openInlineEditor(noteEl, highlightId) {
     const highlight = findHighlightById(highlightId);
     textarea.value = highlight?.note || '';
     autoGrowTextarea(textarea);
-    textarea.focus();
+    textarea.focus({ preventScroll: true }); // revealed below
     // Place cursor at end
     textarea.selectionStart = textarea.selectionEnd = textarea.value.length;
 
@@ -1580,6 +1593,7 @@ function openInlineEditor(noteEl, highlightId) {
 
     // Auto-save on input with debounce
     textarea._inputHandler = () => {
+        followCaret();
         autoGrowTextarea(textarea);
         debouncedSaveInlineNote(highlightId, textarea);
     };
@@ -1587,12 +1601,19 @@ function openInlineEditor(noteEl, highlightId) {
 
     // Escape to close
     textarea._keydownHandler = (e) => {
+        followCaret();
         if (e.key === 'Escape') {
             e.preventDefault();
             closeInlineEditor(noteEl, true);
         }
     };
     textarea.addEventListener('keydown', textarea._keydownHandler);
+
+    // Show the whole editor. The page moves at once while editing, so that any movement
+    // from here on is the reader's (see yieldToScrollingWhileEditing).
+    document.getElementById('main').style.scrollBehavior = 'auto';
+    noteEl.scrollIntoView({ behavior: 'instant', block: 'nearest' });
+    editorLayout = getScrollLayout();
 }
 
 function closeInlineEditor(noteEl, save) {
@@ -1620,6 +1641,7 @@ function closeInlineEditor(noteEl, save) {
 
     noteEl.classList.remove('editing');
     activeInlineEditor = null;
+    document.getElementById('main').style.scrollBehavior = '';
     onEditorClosed();
 
     // If note is now empty, remove the inline note element
@@ -1727,9 +1749,6 @@ function toggleNoteEditor() {
 
     // Open the in-place editor
     openInlineEditor(noteEl, highlightId);
-
-    // Scroll to make the editor visible
-    noteEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
 // Save note (legacy — kept for compatibility, uses new inline save)
@@ -1997,27 +2016,29 @@ function findLinkJump({ search, highlight, anchor }) {
     return window.location.hash ? anchor : null;
 }
 
-// Editing a note can move the page by itself (revealing the editor, typing), so scrolling
-// then only counts as the reader's right after they used the wheel, touch or keys.
-let lastScrollInput = -Infinity;
-function watchScrollingWhileEditing() {
-    const mainContainer = document.getElementById('main');
-    const onInput = event => {
-        // Keys in the note move its caret
-        if (event.type !== 'keydown' || !event.target.closest?.('textarea')) lastScrollInput = performance.now();
-    };
-    mainContainer.addEventListener('wheel', onInput, { passive: true });
-    mainContainer.addEventListener('touchmove', onInput, { passive: true });
-    document.addEventListener('keydown', onInput);
-    mainContainer.addEventListener('scroll', () => {
-        const isReader = performance.now() - lastScrollInput < 500;
-        if (activeInlineEditor && isReader && !latestJump) startReaderJump('scroll');
-    }, { passive: true });
+function getScrollLayout() {
+    const main = document.getElementById('main');
+    return { top: main.scrollTop, range: main.scrollHeight - main.clientHeight };
 }
-watchScrollingWhileEditing();
+
+// A key pressed in the note may scroll the page to its caret, at the latest by the next frame.
+function followCaret() {
+    editorLayout = null;
+    requestAnimationFrame(() => { editorLayout = getScrollLayout(); });
+}
+
+// While a note is being edited the page also moves by itself: when the chapter's height
+// changes, or to follow the caret. Any other scrolling is the reader's, by whatever means.
+function yieldToScrollingWhileEditing() {
+    if (!activeInlineEditor) return;
+    const layout = getScrollLayout();
+    if (layout.range !== editorLayout?.range) editorLayout = layout;
+    else if (Math.abs(layout.top - editorLayout.top) > 2 && !latestJump) startReaderJump('scroll');
+}
+document.getElementById('main').addEventListener('scroll', yieldToScrollingWhileEditing, { passive: true });
 
 // The reader scrolling before `pending` settles supersedes what is waiting for it. While
-// editing a note, watchScrollingWhileEditing decides instead.
+// editing a note, yieldToScrollingWhileEditing decides instead.
 function yieldToScrolling(pending) {
     const mainContainer = document.getElementById('main');
     const top = mainContainer.scrollTop;
