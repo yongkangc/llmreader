@@ -5,3 +5,4 @@ import os
 os.environ["LLMREADER_URL_PREFIX"] = ""
 os.environ.setdefault("LLMREADER_PASSWORD", "test-password")
 os.environ.setdefault("LLMREADER_SECRET_KEY", "test-secret-key")
+os.environ["LLMREADER_COVER_LOOKUP"] = "0"  # no network

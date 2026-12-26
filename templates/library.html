@@ -2,1104 +2,212 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="default">
     <meta name="theme-color" content="#212529">
     <link rel="manifest" href="{{ root_path }}/manifest.json">
     <link rel="apple-touch-icon" href="{{ root_path }}/static/icons/icon-192.png">
-    <title>My Library</title>
+    <title>Library</title>
     <link rel="stylesheet" href="{{ root_path }}/static/theme.css?v={{ asset_version }}">
     <link rel="stylesheet" href="{{ root_path }}/static/app.css?v={{ asset_version }}">
-    <style>
-        .container {
-            max-width: 1100px;
-            margin: 0 auto;
-            padding: 40px 32px 80px;
-            overflow-x: hidden;
-        }
-
-        /* Header */
-        .header {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            margin-bottom: 48px;
-            gap: 16px;
-        }
-
-        .header h1 {
-            font-size: 2rem;
-            font-weight: 700;
-            letter-spacing: -0.04em;
-            color: var(--text-primary);
-        }
-
-        .header-actions {
-            display: flex;
-            gap: 8px;
-            align-items: center;
-        }
-
-        /* Tag Section */
-        .book-list {
-            display: flex;
-            flex-direction: column;
-        }
-
-        .tag-section + .tag-section { margin-top: 4px; }
-
-        /* Section row: full-width target, chevron, count pill, cover peek when collapsed */
-        .tag-header {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            width: calc(100% + 16px);
-            margin: 0 -8px;
-            padding: 10px 8px;
-            border: 0;
-            border-radius: 10px;
-            background: transparent;
-            color: inherit;
-            font: inherit;
-            text-align: left;
-            cursor: pointer;
-            user-select: none;
-            transition: background-color 0.15s ease;
-        }
-        .tag-header:hover { background: var(--bg-card-hover, rgba(0,0,0,0.04)); }
-        .tag-header:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
-        .tag-header:hover .tag-title { color: var(--text-primary); }
-
-        .tag-icon {
-            width: 16px;
-            height: 16px;
-            flex-shrink: 0;
-            color: var(--text-secondary);
-            transition: transform 0.2s ease;
-        }
-        .tag-section.collapsed .tag-icon { transform: rotate(-90deg); }
-
-        .tag-title {
-            font-size: 0.875rem;
-            font-weight: 650;
-            letter-spacing: 0.01em;
-            color: var(--text-secondary);
-            text-transform: capitalize;
-            white-space: nowrap;
-            transition: color 0.15s ease;
-        }
-
-        .tag-count {
-            min-width: 22px;
-            padding: 1px 7px;
-            border-radius: 999px;
-            background: var(--border-subtle, rgba(0,0,0,0.06));
-            color: var(--text-muted);
-            font-size: 0.7rem;
-            font-weight: 600;
-            text-align: center;
-            font-variant-numeric: tabular-nums;
-        }
-
-        .tag-rule {
-            flex: 1;
-            height: 1px;
-            background: var(--border-medium, rgba(0,0,0,0.1));
-            opacity: 0.7;
-        }
-
-        /* Mini cover stack, only when collapsed, so you can see what's inside */
-        .tag-peek { display: none; align-items: center; padding-left: 4px; }
-        .tag-section.collapsed .tag-peek { display: inline-flex; }
-        .tag-peek img, .tag-peek-fallback {
-            width: 18px;
-            height: 26px;
-            border-radius: 3px;
-            object-fit: cover;
-            box-shadow: 0 0 0 2px var(--bg-main, #fff), 0 1px 3px rgba(0,0,0,0.2);
-            background: var(--border-subtle, #ddd);
-        }
-        .tag-peek > * + * { margin-left: -6px; }
-        .tag-peek-fallback {
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 0.6rem;
-            font-weight: 700;
-            color: var(--text-muted);
-        }
-
-        /* Animated expand/collapse (grid 0fr -> 1fr) */
-        .tag-body {
-            display: grid;
-            grid-template-rows: 1fr;
-        }
-        /* Animate only after saved state is restored, so page load doesn't animate */
-        .book-list.ready .tag-body { transition: grid-template-rows 0.25s ease; }
-        .tag-body > .tag-books { min-height: 0; overflow: hidden; padding-top: 12px; padding-bottom: 28px; }
-        .tag-section.collapsed .tag-body { grid-template-rows: 0fr; }
-        .tag-section.collapsed .tag-body > .tag-books { padding-top: 0; padding-bottom: 0; visibility: hidden; }
-
-        .tag-books {
-            display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
-            gap: 24px;
-            content-visibility: auto;
-            contain-intrinsic-size: auto 300px;
-        }
-
-        @media (prefers-reduced-motion: reduce) {
-            .tag-body, .tag-icon { transition: none; }
-        }
-
-        /* Book Card — cover-first vertical layout */
-        .book-card {
-            display: flex;
-            flex-direction: column;
-            text-decoration: none;
-            color: inherit;
-            position: relative;
-            group: book;
-        }
-        .book-card:hover .book-cover {
-            transform: translateY(-3px);
-        }
-
-        /* Cover */
-        .book-cover {
-            width: 100%;
-            aspect-ratio: 2 / 3;
-            border-radius: 6px;
-            overflow: hidden;
-            background: linear-gradient(145deg, var(--bg-surface), var(--border-subtle));
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            position: relative;
-            transition: transform 0.2s ease;
-            box-shadow: 0 2px 8px rgba(0,0,0,0.08);
-            will-change: transform;
-            contain: layout style paint;
-        }
-        body.dark-mode .book-cover {
-            box-shadow: 0 2px 8px rgba(0,0,0,0.25);
-        }
-
-        .book-cover-img {
-            width: 100%;
-            height: 100%;
-            object-fit: cover;
-        }
-
-        .book-cover-fallback {
-            font-size: 2.5rem;
-            font-weight: 700;
-            color: var(--accent-primary);
-            opacity: 0.25;
-            text-transform: uppercase;
-        }
-
-        /* Progress bar on bottom of cover */
-        .cover-progress {
-            position: absolute;
-            bottom: 0;
-            left: 0;
-            right: 0;
-            height: 3px;
-            background: rgba(0,0,0,0.1);
-        }
-        body.dark-mode .cover-progress {
-            background: rgba(255,255,255,0.1);
-        }
-        .cover-progress-fill {
-            height: 100%;
-            background: var(--accent-primary);
-            border-radius: 0 2px 0 0;
-            transition: width 0.4s ease;
-        }
-
-        /* Book meta below cover */
-        .book-meta {
-            padding: 10px 2px 0;
-        }
-        .book-title {
-            font-size: 0.8125rem;
-            font-weight: 600;
-            color: var(--text-primary);
-            line-height: 1.35;
-            display: -webkit-box;
-            -webkit-line-clamp: 2;
-            -webkit-box-orient: vertical;
-            overflow: hidden;
-            margin-bottom: 2px;
-        }
-        .book-author {
-            font-size: 0.75rem;
-            color: var(--text-muted);
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
-        }
-
-        /* Hover overlay with actions */
-        .book-overlay {
-            position: absolute;
-            bottom: 0;
-            left: 0;
-            right: 0;
-            border-radius: 0 0 6px 6px;
-            background: rgba(0,0,0,0.5);
-            opacity: 0;
-            transition: opacity 0.15s ease;
-            display: flex;
-            align-items: center;
-            justify-content: flex-end;
-            padding: 6px 8px;
-            gap: 4px;
-            pointer-events: none;
-            z-index: 2;
-        }
-        .book-card:hover .book-overlay {
-            opacity: 1;
-            pointer-events: auto;
-        }
-
-        .overlay-btn {
-            width: 28px;
-            height: 28px;
-            border-radius: 6px;
-            border: none;
-            background: rgba(0,0,0,0.45);
-            color: white;
-            cursor: pointer;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            transition: background 0.15s ease;
-        }
-        .overlay-btn:hover {
-            background: rgba(0,0,0,0.65);
-        }
-        .overlay-btn.danger:hover {
-            background: rgba(220, 38, 38, 0.7);
-        }
-        .overlay-btn svg {
-            width: 14px;
-            height: 14px;
-        }
-
-        .overlay-btn.completed-btn svg {
-            opacity: 0.6;
-        }
-        .overlay-btn.completed-btn:hover svg {
-            opacity: 1;
-        }
-        .overlay-btn.completed-btn[aria-pressed="true"] {
-            background: rgba(34, 197, 94, 0.75);
-        }
-        .overlay-btn.completed-btn[aria-pressed="true"]:hover {
-            background: rgba(34, 197, 94, 0.9);
-        }
-        .overlay-btn.completed-btn[aria-pressed="true"] svg {
-            opacity: 1;
-        }
-
-        /* Completed section faded */
-        .tag-section.completed-section .book-cover {
-            opacity: 0.55;
-        }
-        .tag-section.completed-section .book-card:hover .book-cover {
-            opacity: 1;
-        }
-
-        /* Add Book Section */
-        .add-book-section {
-            margin-top: 48px;
-            padding-top: 32px;
-            border-top: 1px solid var(--border-subtle);
-            text-align: center;
-        }
-
-        .add-book-btn {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            padding: 10px 20px;
-            font-size: 0.875rem;
-            font-weight: 500;
-            color: var(--text-muted);
-            background: transparent;
-            border: 1px dashed var(--border-medium);
-            border-radius: var(--radius-sm);
-            cursor: pointer;
-            transition: all 0.2s ease;
-        }
-        .add-book-btn:hover {
-            color: var(--accent-primary);
-            border-color: var(--accent-primary);
-            background: var(--accent-light);
-        }
-        .add-book-btn svg { width: 16px; height: 16px; }
-
-        .dropzone {
-            display: none;
-            border: 2px dashed var(--border-medium);
-            border-radius: var(--radius-md);
-            padding: 48px 24px;
-            text-align: center;
-            cursor: pointer;
-            transition: all 0.2s ease;
-            color: var(--text-muted);
-            font-size: 0.9375rem;
-            margin-top: 16px;
-            background: var(--bg-surface);
-        }
-        .dropzone.show { display: block; }
-        .dropzone:hover {
-            border-color: var(--accent-primary);
-            background: var(--accent-light);
-            color: var(--text-primary);
-        }
-        .dropzone.dragging {
-            border-color: var(--accent-primary);
-            background: var(--accent-light);
-            color: var(--accent-primary);
-            transform: scale(1.01);
-        }
-
-        .upload-status {
-            margin-top: 12px;
-            font-size: 0.875rem;
-            color: var(--text-muted);
-            min-height: 20px;
-        }
-        .upload-status.error { color: #dc2626; }
-
-        /* Offline status */
-        .offline-status {
-            font-size: 0.75rem;
-            padding: 4px 10px;
-            border-radius: var(--radius-sm);
-            background: var(--border-subtle);
-            color: var(--text-muted);
-        }
-        .offline-status.online { background: #dcfce7; color: #16a34a; }
-        .offline-status.offline { background: #fef3c7; color: #d97706; }
-        body.dark-mode .offline-status.online { background: #14532d; color: #86efac; }
-        body.dark-mode .offline-status.offline { background: #451a03; color: #fcd34d; }
-
-        .storage-usage {
-            font-size: 0.7rem;
-            padding: 3px 8px;
-            border-radius: var(--radius-sm);
-            background: var(--border-subtle);
-            color: var(--text-muted);
-            cursor: pointer;
-            transition: all 0.2s ease;
-        }
-        .storage-usage:hover {
-            background: var(--bg-card-hover);
-            color: var(--text-secondary);
-        }
-        .storage-usage.has-data {
-            background: var(--accent-light);
-            color: var(--accent-primary);
-        }
-
-        /* Empty State */
-        .empty-state {
-            text-align: center;
-            padding: 80px 20px;
-            color: var(--text-muted);
-        }
-        .empty-state p { font-size: 1rem; }
-
-        /* Modal */
-        .modal {
-            display: none;
-            position: fixed;
-            inset: 0;
-            z-index: 1000;
-            background: rgba(0,0,0,0.5);
-            backdrop-filter: blur(4px);
-        }
-        .modal.show {
-            display: flex;
-            align-items: center;
-            justify-content: center;
-        }
-
-        .modal-content {
-            background: var(--bg-card);
-            padding: 28px;
-            border-radius: var(--radius-lg);
-            max-width: 420px;
-            width: 90%;
-            box-shadow: 0 20px 40px rgba(0,0,0,0.15);
-        }
-        body.dark-mode .modal-content {
-            box-shadow: 0 20px 40px rgba(0,0,0,0.5);
-        }
-
-        .modal-title {
-            font-size: 1.125rem;
-            font-weight: 600;
-            color: var(--text-primary);
-            margin-bottom: 4px;
-        }
-        .modal-subtitle {
-            font-size: 0.875rem;
-            color: var(--text-muted);
-            margin-bottom: 20px;
-        }
-        .modal-input {
-            width: 100%;
-            padding: 10px 14px;
-            border: 1px solid var(--border-medium);
-            border-radius: var(--radius-sm);
-            font-size: 0.9375rem;
-            background: var(--bg-main);
-            color: var(--text-primary);
-            transition: border-color 0.2s ease;
-        }
-        .modal-input:focus {
-            outline: none;
-            border-color: var(--accent-primary);
-        }
-        .modal-actions {
-            display: flex;
-            gap: 10px;
-            justify-content: flex-end;
-            margin-top: 20px;
-        }
-        .modal-btn {
-            padding: 8px 18px;
-            border: none;
-            border-radius: var(--radius-sm);
-            font-size: 0.875rem;
-            font-weight: 500;
-            cursor: pointer;
-            transition: all 0.2s ease;
-        }
-        .modal-btn-cancel {
-            background: var(--border-subtle);
-            color: var(--text-primary);
-        }
-        .modal-btn-cancel:hover { background: var(--border-medium); }
-        .modal-btn-save {
-            background: var(--accent-primary);
-            color: white;
-        }
-        .modal-btn-save:hover { background: var(--accent-hover); }
-        .modal-btn-danger {
-            background: #dc2626;
-            color: white;
-        }
-        .modal-btn-danger:hover { background: #b91c1c; }
-
-        .delete-warning {
-            color: var(--text-muted);
-            margin: 12px 0;
-            font-size: 0.9rem;
-            line-height: 1.5;
-        }
-        .delete-list {
-            margin: 8px 0 16px 20px;
-            color: var(--text-muted);
-            font-size: 0.9rem;
-        }
-        .delete-list li { margin: 4px 0; }
-
-        /* Tag Suggestions */
-        .tag-suggestions {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 8px;
-            margin-top: 12px;
-            max-height: 120px;
-            overflow-y: auto;
-        }
-        .tag-suggestions:empty { display: none; }
-        .tag-suggestions-label {
-            width: 100%;
-            font-size: 0.75rem;
-            color: var(--text-muted);
-            margin-bottom: 4px;
-        }
-        .tag-pill {
-            display: inline-flex;
-            align-items: center;
-            padding: 4px 12px;
-            font-size: 0.8rem;
-            background: var(--bg-surface);
-            color: var(--text-secondary);
-            border: 1px solid var(--border-subtle);
-            border-radius: 20px;
-            cursor: pointer;
-            transition: all 0.2s ease;
-        }
-        .tag-pill:hover {
-            background: var(--accent-primary);
-            color: white;
-            border-color: var(--accent-primary);
-        }
-
-        .book-progress-label {
-            margin-top: 2px;
-            font-size: 0.6875rem;
-            font-weight: 600;
-            color: var(--accent-primary);
-            font-variant-numeric: tabular-nums;
-        }
-        .book-card:focus-within .book-overlay,
-        .book-card:focus-visible .book-overlay {
-            opacity: 1;
-            pointer-events: auto;
-        }
-
-        /* Responsive */
-        @media (max-width: 768px) {
-            .header { flex-wrap: wrap; }
-            .header-actions { flex-wrap: wrap; justify-content: flex-end; }
-            .storage-usage { white-space: nowrap; }
-            .container { padding: 24px 16px 60px; }
-            .header { margin-bottom: 32px; }
-            .header h1 { font-size: 1.5rem; }
-            .tag-books {
-                grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
-                gap: 16px;
-            }
-            /* Always show overlay on touch devices, at the top so the progress bar stays visible */
-            .book-overlay {
-                opacity: 1;
-                pointer-events: auto;
-                top: 0;
-                bottom: auto;
-                border-radius: 6px 6px 0 0;
-                background: linear-gradient(to bottom, rgba(0,0,0,0.45), transparent);
-            }
-        }
-
-        @media (max-width: 480px) {
-            .tag-books {
-                grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
-                gap: 12px;
-            }
-            .book-title { font-size: 0.75rem; }
-            .book-author { font-size: 0.6875rem; }
-        }
-
-        /* Book offline button states */
-        .overlay-btn.downloaded {
-            background: rgba(34, 197, 94, 0.6);
-        }
-        .overlay-btn.downloading {
-            animation: pulse 1s infinite;
-        }
-        @keyframes pulse {
-            0%, 100% { opacity: 1; }
-            50% { opacity: 0.5; }
-        }
-    </style>
+    <link rel="stylesheet" href="{{ root_path }}/static/library.css?v={{ asset_version }}">
     <script src="{{ root_path }}/static/theme-toggle.js?v={{ asset_version }}"></script>
     <script src="{{ root_path }}/static/offline-db.js?v={{ asset_version }}"></script>
+    <script src="{{ root_path }}/static/library.js?v={{ asset_version }}" defer></script>
 </head>
-<body class="page-library">
-    <div class="container">
-        <header class="header">
-            <h1>Library</h1>
-            <div class="header-actions">
-                <span class="storage-usage" id="storageUsage" title="Offline storage usage" onclick="showStorageDetails()">--</span>
-                <span class="offline-status" id="offlineStatus">●</span>
-                <a href="{{ root_path }}/highlights" class="btn btn-secondary" style="font-size:0.8125rem;">Highlights</a>
-                <a href="{{ root_path }}/logout" class="btn btn-ghost" style="font-size:0.8125rem;" title="Log out">Log out</a>
-                <button class="btn btn-ghost" id="themeToggle" onclick="toggleDarkMode()" title="Toggle dark mode">
-                    <svg width="18" height="18" viewBox="0 0 16 16" fill="currentColor" id="themeIcon">
-                        <path d="M6 .278a.768.768 0 0 1 .08.858 7.208 7.208 0 0 0-.878 3.46c0 4.021 3.278 7.277 7.318 7.277.527 0 1.04-.055 1.533-.16a.787.787 0 0 1 .81.316.733.733 0 0 1-.031.893A8.349 8.349 0 0 1 8.344 16C3.734 16 0 12.286 0 7.71 0 4.266 2.114 1.312 5.124.06A.752.752 0 0 1 6 .278z"></path>
-                    </svg>
-                </button>
-            </div>
-        </header>
+<body class="page-library" data-root="{{ root_path }}">
+{% macro icon(name) %}<svg class="icon" aria-hidden="true"><use href="#i-{{ name }}"/></svg>{% endmacro %}
 
-        {% if not books %}
-            <div class="empty-state">
-                <p>No books in your library yet.</p>
-            </div>
+{# Real cover, with a drawn one underneath for books without an image (or if it fails to load). #}
+{% macro cover(book) %}
+<span class="cover{% if not book.cover_image %} no-image{% endif %}" data-hue="{{ book.title | length % 8 }}">
+    <span class="cover-drawn" aria-hidden="true">
+        <span class="cover-drawn-title">{{ book.title.split(':')[0] }}</span>
+        <span class="cover-drawn-author">{{ book.author }}</span>
+    </span>
+    {% if book.cover_image %}<img src="{{ root_path }}{{ book.cover_image }}" alt="" loading="lazy" decoding="async" onerror="this.parentNode.classList.add('no-image'); this.remove()">{% endif %}
+</span>
+{% endmacro %}
+
+{% macro menu_button(book) %}
+<button type="button" class="more-btn" data-action="menu" aria-haspopup="menu" aria-label="Actions for {{ book.title }}">{{ icon('more') }}</button>
+{% endmacro %}
+
+{% macro book_attrs(book) %}data-id="{{ book.id }}" data-title="{{ book.title }}" data-author="{{ book.author }}" data-tags="{{ book.tags | join(',') }}" data-completed="{{ 'true' if book.completed else 'false' }}"{% endmacro %}
+
+{% macro book_card(book) %}
+<article class="book" {{ book_attrs(book) }}>
+    <a class="book-link" href="{{ root_path }}/read/{{ book.id }}/{{ book.last_chapter }}">
+        <span class="book-shelf">{{ cover(book) }}</span>
+        <span class="book-title">{{ book.title }}</span>
+        {% if book.author %}<span class="book-author">{{ book.author }}</span>{% endif %}
+    </a>
+    <div class="book-foot">
+        {% if book.completed %}
+        <span class="book-status done">{{ icon('check') }}Finished</span>
+        {% elif book.progress > 0 %}
+        <span class="book-status"><span class="bar"><span style="width: {{ book.progress }}%"></span></span>{{ book.progress | round | int }}%</span>
         {% else %}
-            {% set books_by_tag = {} %}
-            {% set untagged_books = [] %}
-            {% set completed_books = [] %}
-            {% for book in books %}
-                {% if book.completed %}
-                    {% set _ = completed_books.append(book) %}
-                {% elif book.tags %}
-                    {% for tag in book.tags %}
-                        {% if tag not in books_by_tag %}
-                            {% set _ = books_by_tag.update({tag: []}) %}
-                        {% endif %}
-                        {% set _ = books_by_tag[tag].append(book) %}
-                    {% endfor %}
-                {% else %}
-                    {% set _ = untagged_books.append(book) %}
-                {% endif %}
-            {% endfor %}
-
-            <div class="book-list">
-                {% macro book_card(book) %}
-                <a href="{{ root_path }}/read/{{ book.id }}/{{ book.last_chapter }}" class="book-card" aria-label="{{ book.title }}{% if book.author %} by {{ book.author }}{% endif %}{% if book.completed %}, finished{% elif book.progress > 0 %}, {{ book.progress | round | int }}% read{% endif %}">
-                    <div class="book-cover">
-                        {% if book.cover_image %}
-                            <img class="book-cover-img" src="{{ root_path }}{{ book.cover_image }}" alt="" loading="lazy" decoding="async" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex'">
-                            <span class="book-cover-fallback" style="display:none">{{ book.title[0] }}</span>
-                        {% else %}
-                            <span class="book-cover-fallback">{{ book.title[0] }}</span>
-                        {% endif %}
-                        {% if book.progress > 0 %}
-                        <div class="cover-progress">
-                            <div class="cover-progress-fill" style="width: {{ book.progress }}%"></div>
-                        </div>
-                        {% endif %}
-                        <div class="book-overlay" onclick="event.stopPropagation(); event.preventDefault();">
-                            <button class="overlay-btn book-offline-btn" data-book-id="{{ book.id }}" onclick="event.stopPropagation(); event.preventDefault(); toggleOfflineDownload('{{ book.id }}', this)" title="Download for offline" aria-label="Download for offline">
-                                <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 11.854a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0-.708-.708L8.5 10.293V1.5a.5.5 0 0 0-1 0v8.793L5.354 8.146a.5.5 0 1 0-.708.708l3 3z"/></svg>
-                            </button>
-                            <button class="overlay-btn" onclick="event.stopPropagation(); event.preventDefault(); openTagEditor('{{ book.id }}', '{{ ','.join(book.tags) }}', '{{ book.title | replace("'", "\\'") }}')" title="Edit tags" aria-label="Edit tags">
-                                <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M3 2v4.586l7 7L14.586 9l-7-7H3zM2 2a1 1 0 0 1 1-1h4.586a1 1 0 0 1 .707.293l7 7a1 1 0 0 1 0 1.414l-4.586 4.586a1 1 0 0 1-1.414 0l-7-7A1 1 0 0 1 2 6.586V2z"/><path d="M5.5 5a.5.5 0 1 1 0-1 .5.5 0 0 1 0 1zm0 1a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z"/></svg>
-                            </button>
-                            <button class="overlay-btn danger" onclick="event.stopPropagation(); event.preventDefault(); openDeleteModal('{{ book.id }}', '{{ book.title | replace("'", "\\'") }}')" title="Delete book" aria-label="Delete book">
-                                <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6z"/><path fill-rule="evenodd" d="M14.5 3a1 1 0 0 1-1 1H13v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4h-.5a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1H6a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1h3.5a1 1 0 0 1 1 1v1zM4.118 4 4 4.059V13a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V4.059L11.882 4H4.118zM2.5 3V2h11v1h-11z"/></svg>
-                            </button>
-                            {% set completed_label = 'Mark as not completed' if book.completed else 'Mark as completed' %}
-                            <button class="overlay-btn completed-btn" aria-pressed="{{ 'true' if book.completed else 'false' }}" onclick="event.stopPropagation(); event.preventDefault(); toggleCompleted('{{ book.id }}', this)" title="{{ completed_label }}" aria-label="Completed">
-                                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5l3.25 3.25L13 5"/></svg>
-                            </button>
-                        </div>
-                    </div>
-                    <div class="book-meta">
-                        <div class="book-title">{{ book.title }}</div>
-                        <div class="book-author">{{ book.author }}</div>
-                        {% if book.completed %}
-                        <div class="book-progress-label">Finished</div>
-                        {% elif book.progress > 0 %}
-                        <div class="book-progress-label">{{ book.progress | round | int }}% read</div>
-                        {% endif %}
-                    </div>
-                </a>
-                {% endmacro %}
-
-                {% macro book_section(key, title, books, extra_class='', collapsed=false) %}
-                <section class="tag-section {{ extra_class }}{% if collapsed %} collapsed{% endif %}" data-tag="{{ key }}">
-                    <button type="button" class="tag-header" onclick="toggleSection(this)"
-                            aria-expanded="{{ 'false' if collapsed else 'true' }}" aria-controls="section-{{ key | replace(' ', '-') }}">
-                        <svg class="tag-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.646 5.646a.5.5 0 0 1 .708 0L8 8.293l2.646-2.647a.5.5 0 0 1 .708.708l-3 3a.5.5 0 0 1-.708 0l-3-3a.5.5 0 0 1 0-.708z" fill="currentColor"/></svg>
-                        <span class="tag-title">{{ title }}</span>
-                        <span class="tag-count">{{ books|length }}</span>
-                        <span class="tag-peek" aria-hidden="true">
-                            {% for book in books[:4] %}
-                                {% if book.cover_image %}<img src="{{ root_path }}{{ book.cover_image }}" alt="" loading="lazy" decoding="async">{% else %}<span class="tag-peek-fallback">{{ book.title[0] }}</span>{% endif %}
-                            {% endfor %}
-                        </span>
-                        <span class="tag-rule" aria-hidden="true"></span>
-                    </button>
-                    <div class="tag-body" id="section-{{ key | replace(' ', '-') }}">
-                        <div class="tag-books">
-                            {% for book in books %}
-                                {{ book_card(book) }}
-                            {% endfor %}
-                        </div>
-                    </div>
-                </section>
-                {% endmacro %}
-
-                {% if continue_reading %}
-                    {{ book_section('continue', 'Continue reading', continue_reading, 'continue-section') }}
-                {% endif %}
-                {% for tag in all_tags %}
-                    {% if tag in books_by_tag %}
-                        {{ book_section(tag, tag, books_by_tag[tag]) }}
-                    {% endif %}
-                {% endfor %}
-                {% if untagged_books %}
-                    {{ book_section('untagged', 'Untagged', untagged_books) }}
-                {% endif %}
-                {% if completed_books %}
-                    {{ book_section('completed', 'Completed', completed_books, 'completed-section', collapsed=true) }}
-                {% endif %}
-            </div>
+        <span class="book-status new">Not started</span>
         {% endif %}
-
-        <!-- Add Book Section -->
-        <section class="add-book-section">
-            <button class="add-book-btn" id="addBookBtn" type="button">
-                <svg viewBox="0 0 16 16" fill="currentColor">
-                    <path d="M8 2a.5.5 0 0 1 .5.5v5h5a.5.5 0 0 1 0 1h-5v5a.5.5 0 0 1-1 0v-5h-5a.5.5 0 0 1 0-1h5v-5A.5.5 0 0 1 8 2z"/>
-                </svg>
-                Add book
-            </button>
-            <div class="dropzone" id="dropzone">Drop EPUB or PDF here, or click to browse</div>
-            <input type="file" id="fileInput" accept=".epub,.pdf" style="display:none">
-            <div class="upload-status" id="uploadStatus"></div>
-        </section>
+        <span class="offline-mark" title="Available offline" hidden>{{ icon('download') }}</span>
+        {{ menu_button(book) }}
     </div>
+</article>
+{% endmacro %}
 
-    <script>
-        const dropzone = document.getElementById('dropzone');
-        const fileInput = document.getElementById('fileInput');
-        const addBookBtn = document.getElementById('addBookBtn');
-        const statusEl = document.getElementById('uploadStatus');
+{% macro shelf(key, title, books, collapsed=false) %}
+<section class="shelf{% if collapsed %} collapsed{% endif %}{% if books | length == 1 %} single{% endif %}" data-tag="{{ key }}" style="--n: {{ books | length }}">
+    <h2 class="shelf-head">
+        <button type="button" data-action="collapse" aria-expanded="{{ 'false' if collapsed else 'true' }}" aria-controls="shelf-{{ dom_id(key) }}">
+            <span class="shelf-title">{{ title }}</span>
+            <span class="count">{{ books | length }}</span>
+            {{ icon('chevron') }}
+        </button>
+    </h2>
+    <div class="shelf-books" id="shelf-{{ dom_id(key) }}">
+        {% for book in books %}{{ book_card(book) }}{% endfor %}
+    </div>
+</section>
+{% endmacro %}
+{% macro dom_id(key) %}{{ key | replace(' ', '-') }}{% endmacro %}
 
-        function setStatus(text, isError = false) {
-            statusEl.textContent = text;
-            statusEl.classList.toggle('error', isError);
-        }
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11m-4.5-4L12 15.5 16.5 11M5 20h14"/></symbol>
+    <symbol id="i-tag" viewBox="0 0 24 24"><path d="M4 4h7.5l8.5 8.5-7.5 7.5L4 11.5z"/><path d="M8 8h.01" stroke-width="2.5"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13M10 11v5m4-5v5"/></symbol>
+    <symbol id="i-highlight" viewBox="0 0 24 24"><path d="m9 15-1 4H4l3.5-4M9 15l-2-2 9.5-9 4 4L11 16.5zM13 20h7"/></symbol>
+    <symbol id="i-box" viewBox="0 0 24 24"><path d="M4 8l8-4 8 4v8l-8 4-8-4zM4 8l8 4 8-4M12 12v8"/></symbol>
+    <symbol id="i-logout" viewBox="0 0 24 24"><path d="M14 4H6v16h8M10 12h10m-3.5-3.5L20 12l-3.5 3.5"/></symbol>
+</svg>
 
-        async function uploadFile(file) {
-            if (!file) return;
-            const lower = file.name.toLowerCase();
-            if (!lower.endsWith('.epub') && !lower.endsWith('.pdf')) {
-                setStatus('Please select an EPUB or PDF file', true);
-                return;
-            }
-            setStatus('Uploading…');
-            const data = new FormData();
-            data.append('file', file, file.name);
-            try {
-                const res = await fetch('{{ root_path }}/upload', { method: 'POST', body: data });
-                const body = await res.json().catch(() => ({}));
-                if (!res.ok) { setStatus(body.detail || 'Upload failed', true); return; }
-                setStatus(`Added "${body.title}"`);
-                setTimeout(() => window.location.reload(), 400);
-            } catch (err) { setStatus('Upload failed. Is the server running?', true); }
-        }
+<header class="topbar-lib">
+    <h1>Library</h1>
+    <label class="search">
+        {{ icon('search') }}
+        <input type="search" id="search" placeholder="Search title, author or tag" aria-label="Search library" autocomplete="off" enterkeyhint="search">
+        <kbd>/</kbd>
+    </label>
+    <nav class="top-actions-lib">
+        <span class="offline-pill" id="offlinePill" hidden>Offline</span>
+        <a class="tool" href="{{ root_path }}/highlights" title="Highlights">{{ icon('highlight') }}<span>Highlights</span></a>
+        <button type="button" class="tool" onclick="toggleDarkMode()" title="Toggle dark mode" aria-label="Toggle dark mode"><svg class="icon solid" viewBox="0 0 16 16" id="themeIcon" aria-hidden="true"></svg></button>
+        <button type="button" class="tool" data-action="account" aria-haspopup="menu" title="More" aria-label="More">{{ icon('more') }}</button>
+        <button type="button" class="tool primary" data-action="add" title="Add EPUB or PDF" aria-label="Add book">{{ icon('plus') }}<span>Add book</span></button>
+    </nav>
+</header>
+<input type="file" id="fileInput" accept=".epub,.pdf" multiple hidden>
 
-        addBookBtn.addEventListener('click', () => {
-            dropzone.classList.toggle('show');
-            if (dropzone.classList.contains('show')) {
-                dropzone.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            }
-        });
-        dropzone.addEventListener('click', () => fileInput.click());
-        fileInput.addEventListener('change', (e) => uploadFile(e.target.files[0]));
-        ['dragenter', 'dragover'].forEach(evt => dropzone.addEventListener(evt, (e) => { e.preventDefault(); e.stopPropagation(); dropzone.classList.add('dragging'); }));
-        ['dragleave', 'drop'].forEach(evt => dropzone.addEventListener(evt, (e) => { e.preventDefault(); e.stopPropagation(); dropzone.classList.remove('dragging'); }));
-        dropzone.addEventListener('drop', (e) => { if (e.dataTransfer?.files?.length) uploadFile(e.dataTransfer.files[0]); });
-        ['dragover', 'drop'].forEach(evt => document.body.addEventListener(evt, (e) => e.preventDefault()));
+<main class="library">
+{% if not books %}
+    <button type="button" class="empty" data-action="add">
+        {{ icon('plus') }}
+        <strong>Add your first book</strong>
+        <span>Drop an EPUB or PDF anywhere, or click to browse</span>
+    </button>
+{% else %}
+    {% set books_by_tag = {} %}
+    {% set untagged = [] %}
+    {% set completed = [] %}
+    {% for book in books %}
+        {% if book.completed %}{% set _ = completed.append(book) %}
+        {% elif book.tags %}{% for tag in book.tags %}{% set _ = books_by_tag.setdefault(tag, []).append(book) %}{% endfor %}
+        {% else %}{% set _ = untagged.append(book) %}{% endif %}
+    {% endfor %}
+    {# Biggest shelves first, so the small ones share rows at the end. #}
+    {% set shelves = [] %}
+    {% for tag, tagged in books_by_tag.items() %}{% set _ = shelves.append((tagged | length, tag, tagged)) %}{% endfor %}
+    {% set shelves = shelves | sort(attribute='1') | sort(attribute='0', reverse=true) %}
 
-        function setSectionCollapsed(section, collapsed) {
-            section.classList.toggle('collapsed', collapsed);
-            section.querySelector('.tag-header')?.setAttribute('aria-expanded', String(!collapsed));
-        }
-
-        function toggleSection(header) {
-            const section = header.closest('.tag-section');
-            setSectionCollapsed(section, !section.classList.contains('collapsed'));
-            const collapsed = JSON.parse(localStorage.getItem('collapsedSections') || '{}');
-            collapsed[section.dataset.tag] = section.classList.contains('collapsed');
-            localStorage.setItem('collapsedSections', JSON.stringify(collapsed));
-        }
-
-        function restoreCollapsedState() {
-            // Saved choices win over defaults both ways (e.g. an expanded "Completed" stays open).
-            const collapsed = JSON.parse(localStorage.getItem('collapsedSections') || '{}');
-            document.querySelectorAll('.tag-section').forEach(section => {
-                if (section.dataset.tag in collapsed) setSectionCollapsed(section, collapsed[section.dataset.tag]);
-            });
-        }
-
-        restoreCollapsedState();
-        requestAnimationFrame(() => requestAnimationFrame(() => document.querySelector('.book-list')?.classList.add('ready')));
-
-        let currentBookId = null;
-        let allExistingTags = [];
-
-        async function loadExistingTags() {
-            try {
-                const res = await fetch(`{{ root_path }}/api/tags`);
-                if (res.ok) {
-                    const data = await res.json();
-                    allExistingTags = data.tags || [];
-                }
-            } catch (err) {
-                console.error('Failed to load tags:', err);
-            }
-        }
-        loadExistingTags();
-
-        function renderTagSuggestions(currentTags) {
-            const container = document.getElementById('tagSuggestions');
-            const currentTagList = currentTags.split(',').map(t => t.trim().toLowerCase()).filter(t => t);
-            container.innerHTML = '<span class="tag-suggestions-label">Existing tags:</span>';
-            const suggestions = allExistingTags.filter(tag => !currentTagList.includes(tag.toLowerCase()));
-            if (suggestions.length === 0) { container.innerHTML = ''; return; }
-            suggestions.forEach(tag => {
-                const pill = document.createElement('button');
-                pill.type = 'button';
-                pill.className = 'tag-pill';
-                pill.textContent = tag;
-                pill.onclick = () => addTagFromPill(tag);
-                container.appendChild(pill);
-            });
-        }
-
-        function addTagFromPill(tag) {
-            const input = document.getElementById('tagInput');
-            const currentTags = input.value.split(',').map(t => t.trim()).filter(t => t);
-            if (!currentTags.map(t => t.toLowerCase()).includes(tag.toLowerCase())) {
-                currentTags.push(tag);
-                input.value = currentTags.join(', ');
-            }
-            renderTagSuggestions(input.value);
-            input.focus();
-        }
-
-        function openTagEditor(bookId, currentTags, bookTitle) {
-            currentBookId = bookId;
-            document.getElementById('modalBookTitle').textContent = bookTitle;
-            document.getElementById('tagInput').value = currentTags;
-            renderTagSuggestions(currentTags);
-            document.getElementById('tagModal').classList.add('show');
-            document.getElementById('tagInput').focus();
-        }
-        function closeTagEditor() {
-            document.getElementById('tagModal').classList.remove('show');
-            currentBookId = null;
-        }
-        async function saveTags() {
-            if (!currentBookId) return;
-            const tags = document.getElementById('tagInput').value.split(',').map(t => t.trim()).filter(t => t);
-            try {
-                const res = await fetch(`{{ root_path }}/api/books/${currentBookId}/tags`, {
-                    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tags })
-                });
-                if (!res.ok) { alert(`Failed: ${(await res.json()).detail || 'Unknown error'}`); return; }
-                window.location.reload();
-            } catch (err) { alert(`Failed: ${err.message}`); }
-        }
-        document.addEventListener('keydown', (e) => {
-            if (e.key !== 'Escape') return;
-            closeTagEditor();
-            if (typeof closeDeleteModal === 'function') closeDeleteModal();
-        });
-        document.addEventListener('DOMContentLoaded', () => {
-            document.getElementById('tagModal')?.addEventListener('click', (e) => { if (e.target.id === 'tagModal') closeTagEditor(); });
-            document.getElementById('tagInput')?.addEventListener('input', (e) => { renderTagSuggestions(e.target.value); });
-            document.getElementById('tagInput')?.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') { e.preventDefault(); saveTags(); }
-            });
-        });
-
-        async function toggleCompleted(bookId, btn) {
-            if (btn.disabled) return;
-            btn.disabled = true;
-            const newCompleted = btn.getAttribute('aria-pressed') !== 'true';
-            try {
-                const res = await fetch(`{{ root_path }}/api/books/${bookId}/completed`, {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ completed: newCompleted })
-                });
-                if (!res.ok) {
-                    alert(`Failed: ${(await res.json()).detail || 'Unknown error'}`);
-                    btn.disabled = false;
-                    return;
-                }
-                window.location.reload();
-            } catch (err) {
-                alert(`Failed: ${err.message}`);
-                btn.disabled = false;
-            }
-        }
-    </script>
-
-    <div id="tagModal" class="modal">
-        <div class="modal-content">
-            <h2 class="modal-title">Edit Tags</h2>
-            <p class="modal-subtitle" id="modalBookTitle"></p>
-            <input type="text" id="tagInput" class="modal-input" placeholder="Enter tags separated by commas">
-            <div class="tag-suggestions" id="tagSuggestions">
-                <span class="tag-suggestions-label">Existing tags:</span>
-            </div>
-            <div class="modal-actions">
-                <button class="modal-btn modal-btn-cancel" onclick="closeTagEditor()">Cancel</button>
-                <button class="modal-btn modal-btn-save" onclick="saveTags()">Save</button>
-            </div>
+    {% if continue_reading %}
+    <section class="continue" aria-labelledby="continue-title">
+        <h2 id="continue-title">Continue reading</h2>
+        <div class="continue-row">
+            {% for book in continue_reading %}
+            <article class="resume" {{ book_attrs(book) }}>
+                <a href="{{ root_path }}/read/{{ book.id }}/{{ book.last_chapter }}">
+                    {{ cover(book) }}
+                    <span class="resume-info">
+                        <span class="resume-title">{{ book.title }}</span>
+                        {% if book.author %}<span class="book-author">{{ book.author }}</span>{% endif %}
+                        <span class="resume-progress">
+                            <span class="bar"><span style="width: {{ book.progress }}%"></span></span>
+                            <span>{{ book.progress | round | int }}%</span>
+                            <time datetime="{{ book.last_read }}"></time>
+                        </span>
+                    </span>
+                </a>
+                {{ menu_button(book) }}
+            </article>
+            {% endfor %}
         </div>
+    </section>
+    {% endif %}
+
+    <div class="chips" role="group" aria-label="Filter by tag">
+        <button type="button" class="chip" data-filter="" aria-pressed="true">All <span>{{ books | length }}</span></button>
+        {% for count, tag, _ in shelves %}<button type="button" class="chip" data-filter="{{ tag }}" aria-pressed="false">{{ tag }} <span>{{ count }}</span></button>{% endfor %}
+        {% if untagged %}<button type="button" class="chip" data-filter="untagged" aria-pressed="false">Untagged <span>{{ untagged | length }}</span></button>{% endif %}
+        {% if completed %}<button type="button" class="chip" data-filter="completed" aria-pressed="false">Finished <span>{{ completed | length }}</span></button>{% endif %}
     </div>
 
-    <!-- Delete Confirmation Modal -->
-    <div id="deleteModal" class="modal">
-        <div class="modal-content">
-            <h2 class="modal-title">Delete Book</h2>
-            <p class="modal-subtitle">Delete "<span id="deleteBookTitle"></span>"?</p>
-            <p class="delete-warning">
-                This will permanently remove the book and all associated data including:
-            </p>
-            <ul class="delete-list">
-                <li>Reading progress</li>
-                <li>Highlights and notes</li>
-                <li>Book files</li>
-            </ul>
-            <p class="delete-warning"><strong>This action cannot be undone.</strong></p>
-            <div class="modal-actions">
-                <button class="modal-btn modal-btn-cancel" onclick="closeDeleteModal()">Cancel</button>
-                <button class="modal-btn modal-btn-danger" onclick="confirmDelete()">Delete</button>
-            </div>
+    <div class="shelves">
+        {% for _, tag, tagged in shelves %}{{ shelf(tag, tag, tagged) }}{% endfor %}
+        {% if untagged %}{{ shelf('untagged', 'Untagged', untagged) }}{% endif %}
+        {% if completed %}{{ shelf('completed', 'Finished', completed, collapsed=true) }}{% endif %}
+    </div>
+    <p class="no-results" id="noResults" hidden>No books match “<span></span>”.</p>
+{% endif %}
+</main>
+
+<!-- Book / account actions: popover on desktop, bottom sheet on phones -->
+<div class="menu-backdrop" id="menuBackdrop" hidden></div>
+<div class="menu" id="bookMenu" role="menu" hidden>
+    <p class="menu-title"></p>
+    <button type="button" role="menuitem" data-action="complete">{{ icon('check') }}<span>Mark as finished</span></button>
+    <button type="button" role="menuitem" data-action="tags">{{ icon('tag') }}<span>Edit tags</span></button>
+    <button type="button" role="menuitem" data-action="offline">{{ icon('download') }}<span>Download for offline</span></button>
+    <button type="button" role="menuitem" data-action="delete" class="danger">{{ icon('trash') }}<span>Delete</span></button>
+</div>
+<div class="menu" id="accountMenu" role="menu" hidden>
+    <button type="button" role="menuitem" data-action="storage">{{ icon('box') }}<span id="storageUsage">Offline storage</span></button>
+    <a role="menuitem" href="{{ root_path }}/logout">{{ icon('logout') }}<span>Log out</span></a>
+</div>
+
+<dialog id="tagDialog" class="dialog" aria-labelledby="tagDialogTitle">
+    <form method="dialog">
+        <h2 id="tagDialogTitle">Edit tags</h2>
+        <p class="dialog-book"></p>
+        <input type="text" id="tagInput" class="form-input" placeholder="Tags, separated by commas" aria-label="Tags" autocomplete="off">
+        <div class="tag-suggestions" id="tagSuggestions"></div>
+        <p class="dialog-error" role="alert"></p>
+        <div class="dialog-actions">
+            <button type="button" class="btn btn-secondary" data-action="close-dialog">Cancel</button>
+            <button type="submit" class="btn btn-primary">Save</button>
         </div>
-    </div>
+    </form>
+</dialog>
 
-    <script>
-        let deleteBookId = null;
+<dialog id="deleteDialog" class="dialog" aria-labelledby="deleteDialogTitle">
+    <form method="dialog">
+        <h2 id="deleteDialogTitle">Delete this book?</h2>
+        <p class="dialog-book"></p>
+        <p>This also removes its reading progress, highlights and notes. It can't be undone.</p>
+        <p class="dialog-error" role="alert"></p>
+        <div class="dialog-actions">
+            <button type="button" class="btn btn-secondary" data-action="close-dialog" autofocus>Cancel</button>
+            <button type="submit" class="btn btn-danger">Delete</button>
+        </div>
+    </form>
+</dialog>
 
-        function openDeleteModal(bookId, bookTitle) {
-            deleteBookId = bookId;
-            document.getElementById('deleteBookTitle').textContent = bookTitle;
-            document.getElementById('deleteModal').classList.add('show');
-            document.querySelector('#deleteModal .modal-btn-cancel').focus();
-        }
-
-        function closeDeleteModal() {
-            if (!document.getElementById('deleteModal').classList.contains('show')) return;
-            deleteBookId = null;
-            document.getElementById('deleteModal').classList.remove('show');
-        }
-
-        async function confirmDelete() {
-            if (!deleteBookId) return;
-            const deleteBtn = document.querySelector('.modal-btn-danger');
-            deleteBtn.textContent = 'Deleting...';
-            deleteBtn.disabled = true;
-            try {
-                const response = await fetch(`{{ root_path }}/api/books/${deleteBookId}`, { method: 'DELETE' });
-                const result = await response.json();
-                if (result.success) {
-                    closeDeleteModal();
-                    window.location.reload();
-                } else {
-                    alert('Failed to delete book: ' + (result.detail || 'Unknown error'));
-                    deleteBtn.textContent = 'Delete';
-                    deleteBtn.disabled = false;
-                }
-            } catch (error) {
-                alert('Failed to delete book. Please try again.');
-                deleteBtn.textContent = 'Delete';
-                deleteBtn.disabled = false;
-            }
-        }
-
-        document.getElementById('deleteModal').addEventListener('click', (e) => {
-            if (e.target.id === 'deleteModal') closeDeleteModal();
-        });
-    </script>
-
-    <!-- Offline Support -->
-    <script>
-        if ('serviceWorker' in navigator) {
-            navigator.serviceWorker.register('{{ root_path }}/sw.js', { scope: '{{ root_path }}/' })
-                .then(reg => console.log('[Offline] Service Worker registered'))
-                .catch(err => console.error('[Offline] SW registration failed:', err));
-        }
-
-        function updateOnlineStatus() {
-            const el = document.getElementById('offlineStatus');
-            if (navigator.onLine) {
-                el.textContent = '● Online';
-                el.className = 'offline-status online';
-            } else {
-                el.textContent = '✈ Offline';
-                el.className = 'offline-status offline';
-            }
-        }
-        window.addEventListener('online', updateOnlineStatus);
-        window.addEventListener('offline', updateOnlineStatus);
-        updateOnlineStatus();
-
-        window.addEventListener('online', async () => {
-            if (window.OfflineDB) {
-                const result = await window.OfflineDB.flushOutbox();
-                if (result.success > 0) console.log(`[Offline] Synced ${result.success} items`);
-            }
-        });
-
-        async function updateStorageUsage() {
-            if (!window.OfflineDB) return;
-            const el = document.getElementById('storageUsage');
-            try {
-                const usage = await window.OfflineDB.getStorageUsage();
-                if (usage.total > 0) {
-                    el.textContent = `📦 ${window.OfflineDB.formatBytes(usage.total)} (${usage.bookCount} books)`;
-                    el.classList.add('has-data');
-                } else {
-                    el.textContent = '📦 No offline data';
-                    el.classList.remove('has-data');
-                }
-            } catch (e) { el.textContent = '📦 --'; }
-        }
-
-        function showStorageDetails() {
-            if (!window.OfflineDB) return;
-            window.OfflineDB.getStorageUsage().then(usage => {
-                alert([
-                    `Offline Storage Usage`, `---`,
-                    `Books: ${usage.bookCount}`,
-                    `Chapters: ${window.OfflineDB.formatBytes(usage.chapters)}`,
-                    `Images: ${window.OfflineDB.formatBytes(usage.images)}`,
-                    `Metadata: ${window.OfflineDB.formatBytes(usage.books)}`,
-                    `---`, `Total: ${window.OfflineDB.formatBytes(usage.total)}`, ``,
-                    `Books expire after ${(window.OfflineDB.TTL_MS / 1000 / 60 / 60 / 24).toFixed(0)} days.`,
-                    `Max ${window.OfflineDB.MAX_BOOKS} books stored (LRU eviction).`
-                ].join('\n'));
-            });
-        }
-
-        async function markDownloadedBooks() {
-            if (!window.OfflineDB) return;
-            await window.OfflineDB.runCleanup();
-            const downloadedBooks = await window.OfflineDB.getDownloadedBooks();
-            const downloadedIds = new Set(downloadedBooks.map(b => b.book_id));
-            document.querySelectorAll('.book-offline-btn').forEach(btn => {
-                const bookId = btn.dataset.bookId;
-                if (downloadedIds.has(bookId)) {
-                    btn.classList.add('downloaded');
-                    btn.title = 'Downloaded for offline (click to remove)';
-                    btn.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M10.97 4.97a.75.75 0 0 1 1.07 1.05l-3.99 4.99a.75.75 0 0 1-1.08.02L4.324 8.384a.75.75 0 1 1 1.06-1.06l2.094 2.093 3.473-4.425a.267.267 0 0 1 .02-.022z"/></svg>';
-                }
-            });
-            await updateStorageUsage();
-        }
-        markDownloadedBooks();
-
-        async function toggleOfflineDownload(bookId, btn) {
-            if (!window.OfflineDB) { alert('Offline storage not available'); return; }
-            const isDownloaded = await window.OfflineDB.isBookDownloaded(bookId);
-            if (isDownloaded) {
-                if (confirm('Remove offline download?')) {
-                    await window.OfflineDB.removeDownloadedBook(bookId);
-                    btn.classList.remove('downloaded');
-                    btn.title = 'Download for offline';
-                    btn.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 11.854a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0-.708-.708L8.5 10.293V1.5a.5.5 0 0 0-1 0v8.793L5.354 8.146a.5.5 0 1 0-.708.708l3 3z"/></svg>';
-                    await updateStorageUsage();
-                }
-            } else {
-                btn.classList.add('downloading');
-                btn.title = 'Downloading...';
-                btn.innerHTML = '⏳';
-                try {
-                    await window.OfflineDB.downloadBook(bookId, (completed, total) => { btn.innerHTML = `${completed}/${total}`; });
-                    btn.classList.remove('downloading');
-                    btn.classList.add('downloaded');
-                    btn.title = 'Downloaded for offline (click to remove)';
-                    btn.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M10.97 4.97a.75.75 0 0 1 1.07 1.05l-3.99 4.99a.75.75 0 0 1-1.08.02L4.324 8.384a.75.75 0 1 1 1.06-1.06l2.094 2.093 3.473-4.425a.267.267 0 0 1 .02-.022z"/></svg>';
-                    markDownloadedBooks();
-                    await updateStorageUsage();
-                } catch (err) {
-                    btn.classList.remove('downloading');
-                    btn.title = 'Download failed - click to retry';
-                    btn.innerHTML = '❌';
-                    alert('Download failed: ' + err.message);
-                }
-            }
-        }
-    </script>
+<div class="drop-overlay" id="dropOverlay" hidden><div>{{ icon('plus') }}<strong>Drop to add to your library</strong><span>EPUB or PDF</span></div></div>
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
 </body>
 </html>
