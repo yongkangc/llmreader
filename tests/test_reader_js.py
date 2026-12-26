@@ -9,14 +9,15 @@ import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "static" / "reader-page.js"
 FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "findActiveSection",
-             "progressPayload", "saveProgress", "saveReopenedPage", "applyPinnedScroll",
-             "pinScrollUntilSettled", "loadSavedProgress", "scrollSettled", "restoreScrollPosition",
+             "progressPayload", "saveProgress", "saveReopenedPage", "scrollToPercent",
+             "canRestoreBeforeLoad", "loadSavedProgress", "scrollSettled", "openLink", "isSavedHere",
+             "restoreBeforeLoad", "restoreAfterLoad", "restoreScrollPosition",
              "trackScrollRatio", "keepPositionOnResize", "cameFromOutsideBook", "findLinkJump",
-             "setupTocScrollSpy", "releasePinnedScroll", "collectSearchRuns", "highlightInChapter",
+             "setupTocScrollSpy", "collectSearchRuns", "highlightInChapter",
              "clearInChapterHighlights", "markCurrentMatch", "refreshSearchMatches",
-             "scrollReaderTo", "pausePinnedScroll", "openInlineEditor", "handleReadingKeys",
-             "lowercaseWithOffsets", "releasePinToReach", "scrollToCurrentMatch",
-             "startReaderJump", "jumpToAnchor", "scrollToAnchor", "performSearch",
+             "openInlineEditor", "closeInlineEditor", "lowercaseWithOffsets", "canScrollTo",
+             "scrollToCurrentMatch", "startReaderJump", "jumpToAnchor", "scrollToAnchor",
+             "performSearch", "restoreSearch",
              "loadHighlights", "createHighlightInstant", "upsertLoadedHighlight", "findHighlightById",
              "removeHighlightLocally", "normalizeHighlightTags"]
 
@@ -79,9 +80,9 @@ function restore(paragraphs, highlights) {
 # Records each save as [transport, scroll_percent]; tests settle the fetches themselves.
 FAKE_PROGRESS_PAGE = """
 const READER = { root: '', savedProgress: { chapter_index: 0, scroll_percent: 0.2 } }, bookId = 'b', chapterIndex = 0, totalChapters = 1;
-let scrollRestored = true, pinnedPercent = null, lastSavedProgress = null, inFlightSave = null;
-let position = 0.1, beaconAccepts = true, pinnedLayout = null, releasePin = null, pinPaused = false;
-let activeInlineEditor = null, latestJump = null, supersedeOpening;
+let scrollRestored = true, lastSavedProgress = null, inFlightSave = null;
+let position = 0.1, beaconAccepts = true;
+let activeInlineEditor = null, onEditorClosed = () => {}, latestJump = null, supersedeOpening;
 const openingSuperseded = new Promise(resolve => { supersedeOpening = resolve; });
 const sent = [], requests = [];
 console.error = () => {};
@@ -183,9 +184,8 @@ def test_scroll_spy_finds_section_at_position(position, expected):
     # Scrolling back while a newer position is being saved still needs a save.
     ("saveProgress(); await respond(0); position = 0.2; saveProgress(); position = 0.1; saveProgress()",
      [["fetch", 0.1], ["fetch", 0.2], ["fetch", 0.1]]),
-    # Never before the saved position is known, and while it is held, save that.
+    # Never before the saved position is known.
     ("scrollRestored = false; saveProgress(true)", []),
-    ("position = 0; pinnedPercent = 0.5; saveProgress(true)", [["beacon", 0.5]]),
 ])
 def test_progress_saves(steps, expected):
     assert run_js(f"(async () => {{ {steps}; return sent; }})()") == expected
@@ -201,12 +201,14 @@ def test_page_restored_from_back_forward_cache_saves_its_position(persisted, exp
     assert run_js(f"(async () => {{ {steps}; return sent; }})()") == expected
 
 
-# A chapter whose images are still loading, last saved at 20%.
+# A chapter still loading, last saved at 20%. `media` is an image in it, if any.
 OPENING_CHAPTER = """
 position = null;
 scrollRestored = false;
 const listeners = {};
+let media = null;
 const main = {
+    querySelector: () => media,
     scrollTop: 0, scrollHeight: 1100, clientHeight: 100,
     // Smooth scrolls only move in animate(), and any other scroll replaces them.
     scrollTo({ top, behavior }) {
@@ -224,13 +226,7 @@ const animate = () => {
     emit('scroll');
 };
 const scrollBy = delta => { main.scrollTop += delta; emit('scroll'); };
-const resizers = new Set();
-globalThis.ResizeObserver = class {
-    constructor(f) { this.f = f; }
-    observe() { resizers.add(this.f); }
-    disconnect() { resizers.delete(this.f); }
-};
-const growTo = height => { main.scrollHeight = height; resizers.forEach(f => f()); emit('scroll'); };
+const growTo = height => { main.scrollHeight = height; emit('scroll'); };
 const document = { getElementById: () => main, wasDiscarded: false, referrer: 'https://host/x/' };
 let navigationType = 'navigate';
 Object.defineProperty(globalThis, 'performance', { value: { getEntriesByType: () => [{ type: navigationType }] } });
@@ -242,7 +238,8 @@ const nextFrame = () => frames.splice(0).forEach(f => f());
 let load, land;
 const pageLoaded = new Promise(resolve => { load = async () => { resolve(); await settled(); }; });
 const linkJump = new Promise(resolve => { land = async () => { resolve(); await settled(); }; });
-const highlightsReady = Promise.resolve();
+let showHighlights;
+const highlightsReady = new Promise(resolve => { showHighlights = async () => { resolve(); await settled(); }; });
 const anchorJump = pageLoaded;
 """
 
@@ -269,6 +266,7 @@ def test_arriving_from_outside_the_book_needs_no_request(referrer):
     "document.referrer = 'https://host/x/read/b%20k/7'",
     "document.referrer = ''",  # a bookmark opened over a page of this book looks like this
     "navigationType = 'reload'", "navigationType = 'back_forward'", "document.wasDiscarded = true",
+    "media = {}",  # images still to load would move the position
 ])
 def test_reload_and_reused_pages_restore_the_servers_position(setup):
     # The outgoing page's last save (70%) reaches the server after this page was rendered,
@@ -287,20 +285,24 @@ def test_failed_position_request_falls_back_to_the_rendered_one(failure):
     assert open_chapter(steps, "main.scrollTop") == 200
 
 
-def test_position_is_held_through_taps_and_layout_changes():
-    steps = """restoreScrollPosition(null); await settled();
-        ['pointerdown', 'keydown', 'click'].forEach(emit); growTo(5100); growTo(10100)"""
-    assert open_chapter(steps, "[main.scrollTop, resizers.size]") == [2000, 1]
-    # Content outside the chapter (e.g. the search bar) can change the range too.
-    steps += "; main.scrollHeight = 20100; emit('scroll')"
-    assert open_chapter(steps, "[main.scrollTop, resizers.size]") == [4000, 1]
-    assert open_chapter(steps + "; await load()", "[main.scrollTop, resizers.size, listeners.scroll.length]") \
-        == [4000, 0, 0]
+@pytest.mark.parametrize("reader, expected", [
+    ("", 400),  # notes made the chapter longer: same percentage
+    ("scrollBy(-50)", 150), ("startReaderJump('tts')", 200), ("activeInlineEditor = {}", 200),
+])
+def test_notes_arriving_after_an_early_restore_keep_the_percentage(reader, expected):
+    steps = f"restoreScrollPosition(null); await settled(); {reader}; main.scrollHeight = 2100; await showHighlights()"
+    assert open_chapter(steps, "main.scrollTop") == expected
 
 
-def test_scrolling_takes_over_the_held_position():
-    steps = "restoreScrollPosition(null); await settled(); growTo(2100); scrollBy(-100); growTo(4100); await load(); saveProgress(true)"
-    assert open_chapter(steps, "[main.scrollTop, sent]") == [300, [["beacon", 0.075]]]
+def test_highlights_without_notes_do_not_scroll_again():
+    # It would cancel a scroll that is just starting, e.g. a wheel tick or PageDown.
+    steps = "restoreScrollPosition(null); await settled(); main.animation = 450; await showHighlights(); animate()"
+    assert open_chapter(steps, "main.scrollTop") == 450
+
+
+def test_stalled_highlights_do_not_block_saving():
+    steps = "restoreScrollPosition(null); await load(); scrollBy(100); saveProgress(true)"
+    assert open_chapter(steps, "sent") == [["beacon", 0.3]]
 
 
 # Each kind of link, and the jump it depends on.
@@ -388,40 +390,6 @@ def test_resize_keeps_the_scrolled_ratio():
     assert open_chapter(steps, "[main.scrollTop, resizing]") == [1000, False]
 
 
-def test_requested_scroll_survives_a_layout_change_from_the_same_click():
-    # Jumping to a search result also opens the results panel, which changes the scroll range.
-    steps = "restoreScrollPosition(null); await settled(); main.scrollHeight = 1400; scrollReaderTo(900); growTo(1500); animate()"
-    assert open_chapter(steps, "[main.scrollTop, pinnedPercent, resizers.size]") == [900, None, 0]
-
-
-# The chapter is shorter than the window until its images arrive.
-UNSCROLLABLE = "main.scrollHeight = 100; restoreScrollPosition(null); await settled()"
-IMAGES_ARRIVE = "saveProgress(true); growTo(1100); await load(); saveProgress(true)"
-
-
-@pytest.mark.parametrize("action", [
-    *(f"press('{key}')" for key in ["ArrowDown", "ArrowUp", " ", "PageDown", "PageUp", "Home", "End"]),
-    "scrollReaderTo(300)",
-])
-def test_requests_that_cannot_scroll_yet_keep_the_saved_position(action):
-    assert open_chapter(f"{KEYS}; {UNSCROLLABLE}; {action}; {IMAGES_ARRIVE}", "[main.scrollTop, sent]") \
-        == [200, [["beacon", 0.2]]]
-
-
-@pytest.mark.parametrize("key, expected", [("PageDown", 280), ("ArrowUp", 120), ("Home", 0), ("End", 1000)])
-def test_keys_that_scroll_take_over_the_held_position(key, expected):
-    # Even if the chapter settles, or grows, before the smooth scroll has begun to move.
-    for settle in ["await load()", "growTo(1100); await load()", "growTo(1200); await load()"]:
-        steps = f"{KEYS}; restoreScrollPosition(null); await settled(); press('{key}'); {settle}; animate()"
-        assert open_chapter(steps, "[main.scrollTop, pinnedPercent]") == [expected, None]
-
-
-def test_settling_does_not_cancel_a_scroll_that_is_starting():
-    # e.g. a wheel tick, which smooth-scrolls without telling us
-    steps = "restoreScrollPosition(null); await settled(); main.animation = 450; await load(); animate()"
-    assert open_chapter(steps, "main.scrollTop") == 450
-
-
 def test_temporary_end_of_a_loading_chapter_is_not_saved():
     # Reaching 100% marks the book completed for good.
     steps = """READER.savedProgress = { chapter_index: 0, scroll_percent: 0 };
@@ -432,41 +400,40 @@ def test_temporary_end_of_a_loading_chapter_is_not_saved():
     assert open_chapter(steps, "sent") == [["fetch", 0.1]]
 
 
-KEYS = """
-    globalThis.Element = class {};
-    window.innerHeight = 100;
-    window.matchMedia = () => ({ matches: false });
-    const press = key => handleReadingKeys({ key, preventDefault() {} })"""
-
 NOTE = """
     globalThis.findHighlightById = () => ({ note: 'text' });
-    globalThis.autoGrowTextarea = () => {};
-    const parts = { addEventListener() {}, focus() {} };
-    const note = {
-        classList: { add() {}, remove() {} }, querySelector: () => parts,
-        scrollIntoView() { main.scrollTo({ top: 640 }); }, // the scroll event comes later
-    }"""
+    globalThis.autoGrowTextarea = globalThis.saveInlineNoteToServer = () => {};
+    globalThis.inlineNoteSaveTimers = {};
+    const makeNote = () => {
+        const classes = new Set(), parts = { value: '', addEventListener() {}, removeEventListener() {}, focus() {} };
+        return {
+            classList: { add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c) },
+            dataset: {}, querySelector: () => parts,
+        };
+    };
+    const note = makeNote()"""
+POSITION = "respond(0, true, false, { chapter_index: 0, scroll_percent: 0.7 })"
 
 
-def test_editing_a_note_stops_the_held_position_from_moving_the_page():
-    steps = f"{NOTE}; restoreScrollPosition(null); await settled(); openInlineEditor(note, 'h'); growTo(5100)"
-    assert open_chapter(steps, "main.scrollTop") == 200
-    # An on-screen keyboard resizes the window.
-    assert open_chapter(steps + "; keepPositionOnResize(); nextFrame(); nextFrame()", "main.scrollTop") == 200
-    # Once loaded, the note is brought back into view. The reader hasn't scrolled yet.
-    steps += "; await load(); emit('scroll'); saveProgress(true)"
-    assert open_chapter(steps, "[main.scrollTop, sent]") == [640, [["beacon", 0.2]]]
-    assert open_chapter(steps + "; scrollBy(860); saveProgress(true)", "sent") == [["beacon", 0.2], ["beacon", 0.3]]
+@pytest.mark.parametrize("before_load", [True, False])
+def test_editing_a_note_postpones_the_saved_position(before_load):
+    # Revealing the editor scrolls smoothly, so scroll events don't mean the reader left.
+    edit = "openInlineEditor(note, 'h'); scrollBy(40)"
+    opening = f"{edit}; growTo(5100); await load()" if before_load else f"await load(); {edit}"
+    steps = f"{NOTE}; media = {{}}; restoreScrollPosition(null); {opening}; await {POSITION}; saveProgress(true)"
+    assert open_chapter(steps, "[main.scrollTop, sent]") == [40, [["read"]]]
+    # Going straight to another note is still editing.
+    steps += "; const other = makeNote(); openInlineEditor(other, 'i'); await settled(); saveProgress(true)"
+    assert open_chapter(steps, "[main.scrollTop, sent]") == [40, [["read"]]]
+    steps += "; closeInlineEditor(other, true); await settled(); saveProgress(true)"
+    assert open_chapter(steps, "[getScrollPercent(), sent]") == [0.7, [["read"], ["beacon", 0.7]]]
 
 
-def test_closing_a_note_without_scrolling_returns_to_the_saved_position():
-    steps = f"{NOTE}; {UNSCROLLABLE}; openInlineEditor(note, 'h'); activeInlineEditor = null; {IMAGES_ARRIVE}"
-    assert open_chapter(steps, "[main.scrollTop, sent]") == [200, [["beacon", 0.2]]]
-
-
-def test_scrolling_while_editing_a_note_is_not_undone():
-    steps = f"{NOTE}; restoreScrollPosition(null); await settled(); openInlineEditor(note, 'h'); scrollBy(300); await load()"
-    assert open_chapter(steps, "[main.scrollTop, pinnedPercent, pinPaused]") == [500, None, False]
+def test_picking_a_section_while_editing_a_note_wins():
+    steps = f"""{NOTE}; navigationType = 'reload'; restoreScrollPosition(null); await load();
+        openInlineEditor(note, 'h'); await {POSITION}; {PICK_SECTION}; {LAND}; closeInlineEditor(note, true);
+        await settled(); saveProgress(true)"""
+    assert open_chapter(steps, "[main.scrollTop, sent]") == [600, [["read"], ["beacon", 0.6]]]
 
 
 # `tree` nests [name, ...children]; strings are text nodes.
@@ -633,7 +600,7 @@ def test_search_without_the_highlight_api_scrolls_natively():
             scrollIntoView: options => calls.push(options),
         });
         scrollToCurrentMatch()"""
-    assert open_chapter(steps, "[calls, pinnedPercent]") == [[{"behavior": "smooth", "block": "center"}], None]
+    assert open_chapter(steps, "calls") == [{"behavior": "smooth", "block": "center"}]
 
 
 # The reader picks the TOC entry of a section 600px down, at the URL's hash.
@@ -650,7 +617,7 @@ LAND = "await wait(120); animate(); emit('scrollend'); await settled()"
 def test_picking_a_section_beats_a_late_position_response():
     steps = f"""navigationType = 'reload'; restoreScrollPosition(null); await settled(); {PICK_SECTION};
         await load(); {LAND}; await respond(0, true, false, {{ chapter_index: 0, scroll_percent: 0.2 }})"""
-    assert open_chapter(steps, "[main.scrollTop, pinnedPercent]") == [600, None]
+    assert open_chapter(steps, "main.scrollTop") == 600
 
 
 def test_picking_a_section_allows_saving_without_the_position_response():
@@ -673,15 +640,24 @@ def test_picking_a_section_that_does_not_exist_keeps_the_restore():
     assert open_chapter(steps, "main.scrollTop") == 200
 
 
-def test_a_note_being_edited_is_not_moved_by_a_late_position():
-    steps = f"""{NOTE}; note.scrollIntoView = () => {{}}; navigationType = 'reload'; restoreScrollPosition(null);
-        await load(); openInlineEditor(note, 'h'); saveProgress(true);
-        await respond(0, true, false, {{ chapter_index: 0, scroll_percent: 0.7 }}); saveProgress(true)"""
-    assert open_chapter(steps, "[main.scrollTop, sent]") == [0, [["read"], ["beacon", 0.7]]]
-    # Typing makes the note taller, and closing it doesn't scroll either.
-    steps += "; growTo(1200); activeInlineEditor = null; growTo(1100); lastSavedProgress = null; saveProgress(true)"
-    assert open_chapter(steps, "[main.scrollTop, sent.at(-1)]") == [0, ["beacon", 0.7]]
-    assert open_chapter(steps + "; scrollBy(100); saveProgress(true)", "sent.at(-1)") == ["beacon", 0.1]
+# Read-aloud starts at a paragraph `top` px down that is taller than the window.
+READ_ALOUD = """
+    main.getBoundingClientRect = () => ({{ top: 0, bottom: 100, height: 100 }});
+    const element = {{ getBoundingClientRect: () => ({{ top: {top} - main.scrollTop, bottom: {top} + 200 - main.scrollTop }}) }};
+    ({{ state: {{ segments: [{{ element }}] }}, {method} }}).scrollToSegment(0)"""
+
+
+@pytest.mark.parametrize("top, expected", [
+    (10, [700, [["read"], ["beacon", 0.7]]]),  # nowhere to scroll to: not a new position
+    (430, [400, [["read"], ["beacon", 0.4]]]),
+])
+def test_read_aloud_replaces_the_saved_position_only_if_it_scrolls(top, expected):
+    player = SCRIPT.with_name("tts") / "tts-player.js"
+    method = re.search(r"^    scrollToSegment: .*?^    }", player.read_text(encoding="utf-8"), re.M | re.S).group(0)
+    steps = f"""navigationType = 'reload'; restoreScrollPosition(null); await load();
+        {READ_ALOUD.format(top=top, method=method)}; await settled(); saveProgress(true);
+        animate(); emit('scrollend'); await settled(); await {POSITION}; saveProgress(true)"""
+    assert open_chapter(steps, "[main.scrollTop, sent]") == expected
 
 
 @pytest.mark.parametrize("link", ["hash = '#highlight-x'", "search = '?search=word'"])
@@ -693,6 +669,13 @@ def test_scrolling_away_from_a_stalled_link_allows_saving(link, early):
         await settled(); emit('scrollend'); await settled(); saveProgress(true)"""
     # The late jump checks latestJump before it scrolls.
     assert open_chapter(steps, "[sent, latestJump?.kind]") == [[["beacon", 0.3]], "scroll"]
+
+
+def test_scrolling_after_giving_up_on_a_link_still_stops_its_late_jump():
+    steps = """const wait = setTimeout; globalThis.setTimeout = (f, ms) => wait(f, ms === 5000 ? 0 : ms);
+        window.location.hash = '#highlight-x'; restoreScrollPosition(linkJump); await load();
+        await settled(); scrollBy(300)"""
+    assert open_chapter(steps, "latestJump?.kind") == "scroll"
 
 
 def test_a_link_with_an_anchor_ignores_the_browsers_own_scrolling():
@@ -734,16 +717,30 @@ def test_late_highlights_response_keeps_what_the_reader_did(steps, expected):
     assert result == [expected, sorted(name for name, _ in expected)]
 
 
-@pytest.mark.parametrize("jump, expected", [("", ["scrolled"]), ("startReaderJump('anchor')", [])])
+# Search responses list one local match per entry; records which index is scrolled to.
+SEARCHING = """
+    const element = { classList: { add() {}, remove() {} } };
+    Object.assign(globalThis, {
+        document: { getElementById: () => element }, searchAbortController: null, searchCurrentIndex: -1,
+        searchRanges: [], flatResults: [], crossChapterResults: null, scrolls: [],
+        clearInChapterHighlights() {}, highlightInChapter() {}, renderResultsPanel() {},
+        updateSearchUI() {}, highlightActiveResult() {}, scrollToCurrentMatch() { scrolls.push(searchCurrentIndex); },
+    });
+    const found = () => respond(0, true, false, { results: [{ chapter_index: 0, matches: [{}, {}, {}, {}] }] })"""
+
+
+@pytest.mark.parametrize("jump, expected", [("", [0]), ("startReaderJump('anchor')", [])])
 def test_late_search_results_do_not_undo_a_newer_jump(jump, expected):
-    steps = f"""
-        const element = {{ classList: {{ add() {{}}, remove() {{}} }} }};
-        Object.assign(globalThis, {{
-            document: {{ getElementById: () => element }}, searchAbortController: null, searchCurrentIndex: -1,
-            searchRanges: [], flatResults: [], crossChapterResults: null, scrolls: [],
-            clearInChapterHighlights() {{}}, highlightInChapter() {{}}, renderResultsPanel() {{}},
-            updateSearchUI() {{}}, highlightActiveResult() {{}}, scrollToCurrentMatch() {{ scrolls.push('scrolled'); }},
-        }});
-        performSearch('word'); {jump};
-        await respond(0, true, false, {{ results: [{{ chapter_index: 0, matches: [{{}}] }}] }})"""
+    steps = f"{SEARCHING}; performSearch('word'); {jump}; await found()"
     assert run_js(f"(async () => {{ {steps}; return scrolls; }})()") == expected
+
+
+@pytest.mark.parametrize("before, after, scrolls", [
+    ("", "", [0, 3]), ("startReaderJump('scroll')", "", []), ("", "startReaderJump('scroll')", []),
+])
+def test_scrolling_away_from_a_search_link_only_selects_its_match(before, after, scrolls):
+    # `before` happens while the link still waits to search, `after` during its request.
+    steps = f"""{SEARCHING}; globalThis.window = {{ location: {{ search: '?search=word&si=3' }} }};
+        const opened = restoreSearch(); {before};
+        await new Promise(resolve => setTimeout(resolve, 250)); {after}; await found(); await opened"""
+    assert run_js(f"(async () => {{ {steps}; return [scrolls, searchCurrentIndex]; }})()") == [scrolls, 3]

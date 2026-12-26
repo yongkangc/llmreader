@@ -18,6 +18,14 @@ function startReaderJump(kind, started) {
     supersedeOpening(started);
 }
 
+// Whether scrolling to `top` would move the page at all. If not, a jump there leaves the
+// saved position to be restored as usual.
+function canScrollTo(top) {
+    const main = document.getElementById('main');
+    const target = Math.min(main.scrollHeight - main.clientHeight, Math.max(0, top));
+    return Math.abs(target - main.scrollTop) > 2;
+}
+
 // Highlight state
 let currentSelection = null;
 let currentHighlightId = null;
@@ -90,7 +98,7 @@ async function scrollToAnchor() {
             const scrollTo = mainContainer.scrollTop + (targetRect.top - containerRect.top) - 20; // 20px offset from top
 
             // Smooth scroll within the container
-            scrollReaderTo(scrollTo);
+            mainContainer.scrollTo({ top: scrollTo, behavior: 'smooth' });
 
             // Add a temporary highlight to show where we scrolled
             targetElement.style.backgroundColor = 'rgba(52, 152, 219, 0.2)';
@@ -703,7 +711,7 @@ document.addEventListener('keydown', function(e) {
 });
 
 // Keyboard navigation: Arrow keys for chapter navigation and scrolling
-function handleReadingKeys(e) {
+document.addEventListener('keydown', function(e) {
     // Ignore interactive/editable targets and modified shortcuts.
     const target = e.target;
     if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey ||
@@ -732,36 +740,41 @@ function handleReadingKeys(e) {
             break;
         case 'ArrowUp':
             e.preventDefault();
-            scrollReaderTo(mainContainer.scrollTop - scrollAmount, scrollBehavior);
+            mainContainer.scrollBy({
+                top: -scrollAmount,
+                behavior: scrollBehavior
+            });
             break;
         case 'ArrowDown':
             e.preventDefault();
-            scrollReaderTo(mainContainer.scrollTop + scrollAmount, scrollBehavior);
+            mainContainer.scrollBy({
+                top: scrollAmount,
+                behavior: scrollBehavior
+            });
             break;
         case ' ':
             if (typeof TtsPlayer !== 'undefined' && TtsPlayer.state && TtsPlayer.state.isActive) return;
             e.preventDefault();
-            scrollReaderTo(mainContainer.scrollTop + (e.shiftKey ? -scrollAmount : scrollAmount), scrollBehavior);
+            mainContainer.scrollBy({ top: e.shiftKey ? -scrollAmount : scrollAmount, behavior: scrollBehavior });
             break;
         case 'PageUp':
             e.preventDefault();
-            scrollReaderTo(mainContainer.scrollTop - scrollAmount, scrollBehavior);
+            mainContainer.scrollBy({ top: -scrollAmount, behavior: scrollBehavior });
             break;
         case 'PageDown':
             e.preventDefault();
-            scrollReaderTo(mainContainer.scrollTop + scrollAmount, scrollBehavior);
+            mainContainer.scrollBy({ top: scrollAmount, behavior: scrollBehavior });
             break;
         case 'Home':
             e.preventDefault();
-            scrollReaderTo(0, scrollBehavior);
+            mainContainer.scrollTo({ top: 0, behavior: scrollBehavior });
             break;
         case 'End':
             e.preventDefault();
-            scrollReaderTo(mainContainer.scrollHeight, scrollBehavior);
+            mainContainer.scrollTo({ top: mainContainer.scrollHeight, behavior: scrollBehavior });
             break;
     }
-}
-document.addEventListener('keydown', handleReadingKeys);
+});
 
 // ===== HIGHLIGHTING SYSTEM =====
 
@@ -1464,6 +1477,7 @@ function hideNoteTooltip() {
 
 // Inline note management
 let activeInlineEditor = null; // track currently editing note
+let onEditorClosed = () => {};
 let inlineNoteSaveTimers = {}; // debounce timers per highlight
 
 function insertAfterBlock(mark, el) {
@@ -1529,7 +1543,6 @@ function openInlineEditor(noteEl, highlightId) {
 
     noteEl.classList.add('editing');
     activeInlineEditor = noteEl;
-    pausePinnedScroll();
 
     const textarea = noteEl.querySelector('.inline-note-textarea');
     const highlight = findHighlightById(highlightId);
@@ -1585,6 +1598,7 @@ function closeInlineEditor(noteEl, save) {
 
     noteEl.classList.remove('editing');
     activeInlineEditor = null;
+    onEditorClosed();
 
     // If note is now empty, remove the inline note element
     if (!noteText) {
@@ -1894,93 +1908,15 @@ function requestProgressUpdate() {
 // be saved: the position isn't the reader's yet, or missing images make the chapter
 // so short that its end looks reached (which marks the book completed for good).
 let scrollRestored = false;
-// Saved position to hold while images and notes are still changing the chapter's
-// height; null once something else scrolls or the layout is final.
-let pinnedPercent = null;
-let pinnedLayout = null; // where the last pinned scroll landed, and in what scroll range
-let pinPaused = false; // stop moving the page, but keep reporting the saved position
-let releasePin = null;
 
-function releasePinnedScroll() {
-    releasePin?.();
-}
-
-// Leave the page where it is while a note is being edited. The saved position still
-// counts until something scrolls: the chapter may be too short to have a real one yet.
-function pausePinnedScroll() {
-    if (pinnedPercent === null) return;
-    pinPaused = true;
-    scrollRatio = null; // nor may a resize (e.g. the on-screen keyboard) put it back
-}
-
-// Call before scrolling to a spot the reader asked for. The layout may change before
-// the scroll gets going, so don't let that put the pinned position back, unless
-// nothing will move. Returns whether something will.
-function releasePinToReach(top) {
-    const mainContainer = document.getElementById('main');
-    const range = mainContainer.scrollHeight - mainContainer.clientHeight;
-    const target = Math.min(range, Math.max(0, top));
-    const moves = Math.abs(target - mainContainer.scrollTop) > 2;
-    if (moves) releasePinnedScroll();
-    return moves;
-}
-
-function scrollReaderTo(top, behavior = 'smooth') {
-    releasePinToReach(top);
-    document.getElementById('main').scrollTo({ top, behavior });
-}
-
-function applyPinnedScroll() {
-    if (pinnedPercent === null) return;
-    const mainContainer = document.getElementById('main');
-    const range = mainContainer.scrollHeight - mainContainer.clientHeight;
-    if (range === pinnedLayout?.range) return; // would only cancel a scroll that is starting
-    if (!pinPaused) {
-        mainContainer.scrollTo({ top: pinnedPercent * range, behavior: 'instant' });
-        scrollRatio = pinnedPercent; // a resize may come before the scroll event
-    }
-    pinnedLayout = { top: mainContainer.scrollTop, range };
+// Scroll to a saved position. Returns where that is and in what scroll range.
+function scrollToPercent(percent) {
+    const main = document.getElementById('main');
+    const range = main.scrollHeight - main.clientHeight;
+    main.scrollTo({ top: percent * range, behavior: 'instant' });
+    scrollRatio = percent; // a resize may come before the scroll event
     updateReadingProgress();
-}
-
-function pinScrollUntilSettled(percent) {
-    const mainContainer = document.getElementById('main');
-    const observer = new ResizeObserver(applyPinnedScroll);
-    releasePin = () => {
-        pinnedPercent = null;
-        pinPaused = false;
-        releasePin = null;
-        observer.disconnect();
-        mainContainer.removeEventListener('scroll', onScroll);
-    };
-    // Taps and key presses alone don't give up the position. Any scroll we didn't
-    // make does, whether by touch, wheel, keyboard, TOC, search or read-aloud.
-    const onScroll = () => {
-        const range = mainContainer.scrollHeight - mainContainer.clientHeight;
-        if (range !== pinnedLayout.range) applyPinnedScroll(); // the layout moved, not the reader
-        else if (Math.abs(mainContainer.scrollTop - pinnedLayout.top) > 2) releasePinnedScroll();
-    };
-
-    pinnedPercent = percent;
-    pinnedLayout = null;
-    pinPaused = Boolean(activeInlineEditor);
-    applyPinnedScroll();
-    observer.observe(mainContainer);
-    observer.observe(document.getElementById('chapterContent'));
-    mainContainer.addEventListener('scroll', onScroll, { passive: true });
-    Promise.all([highlightsReady, pageLoaded]).then(() => {
-        if (pinPaused) pinnedLayout = null; // the page wasn't kept at the saved position
-        if (pinPaused && activeInlineEditor) {
-            // Images may have pushed the note being edited out of view. Bringing it back
-            // isn't the reader scrolling, so stay paused until they do.
-            activeInlineEditor.scrollIntoView({ behavior: 'instant', block: 'nearest' });
-            applyPinnedScroll();
-            return;
-        }
-        pinPaused = false; // the note was closed without scrolling
-        applyPinnedScroll();
-        releasePinnedScroll();
-    });
+    return { top: main.scrollTop, range };
 }
 
 // Whether this page was opened from somewhere other than this book, e.g. the library.
@@ -1995,15 +1931,18 @@ function cameFromOutsideBook() {
     return bookUrl(document.referrer) !== bookUrl(window.location.href);
 }
 
-// The position rendered into the page is current when arriving from elsewhere. Coming
-// from this book (or a reload of it) the page can be rendered before the outgoing
-// one's last save arrives, and back/forward or restored tabs may reuse old HTML, so
-// those ask the server, once loaded to give that save time to land.
-async function loadSavedProgress() {
+// Usually the position is restored after load, and asked from the server: coming from
+// this book (or a reload of it) the page can be rendered before the outgoing one's last
+// save arrives, and back/forward or restored tabs may reuse old HTML. Opening a book
+// from elsewhere the rendered position is current, and without media that is still to
+// change the chapter's height it can be used right away.
+function canRestoreBeforeLoad() {
     const navigation = performance.getEntriesByType('navigation')[0];
-    const isRendered = navigation?.type === 'navigate' && !document.wasDiscarded && cameFromOutsideBook();
-    if (isRendered) return READER.savedProgress;
-    await pageLoaded;
+    return navigation?.type === 'navigate' && !document.wasDiscarded && cameFromOutsideBook() &&
+        !document.getElementById('chapterContent').querySelector('img, image, picture, video, iframe, object, embed');
+}
+
+async function loadSavedProgress() {
     try {
         const response = await fetch(`${READER.root}/api/books/${bookId}/progress`);
         if (response.ok) return await response.json();
@@ -2040,7 +1979,7 @@ function findLinkJump({ search, highlight, anchor }) {
 }
 
 // `linkJump` settles once the page has started scrolling to its target.
-async function restoreScrollPosition(linkJump) {
+async function openLink(linkJump) {
     // The reader scrolling away first supersedes it. Not if there is an anchor, which the
     // browser scrolls to by itself, nor while editing a note, which can nudge the page.
     const mainContainer = document.getElementById('main');
@@ -2048,23 +1987,50 @@ async function restoreScrollPosition(linkJump) {
         if (!latestJump && !activeInlineEditor) startReaderJump('scroll');
     };
     const hasAnchor = /^#(?!highlight-)/.test(window.location.hash);
-    if (linkJump && !hasAnchor) mainContainer.addEventListener('scroll', onScroll, { passive: true });
+    if (!hasAnchor) mainContainer.addEventListener('scroll', onScroll, { passive: true });
+    const jumped = linkJump
+        .catch(err => console.error('Failed to open the linked position:', err))
+        .then(() => mainContainer.removeEventListener('scroll', onScroll));
 
-    let progress = null;
-    if (linkJump) {
-        // Neither a stalled request nor a bad link may block saving for good
-        const jumpFailed = err => console.error('Failed to open the linked position:', err);
-        const timeout = pageLoaded.then(() => new Promise(resolve => setTimeout(resolve, 5000)));
-        await Promise.race([linkJump.catch(jumpFailed), openingSuperseded, timeout]);
-    } else {
-        progress = await Promise.race([loadSavedProgress(), openingSuperseded]);
-    }
+    // A stalled request may not block saving for good
+    const timeout = pageLoaded.then(() => new Promise(resolve => setTimeout(resolve, 5000)));
+    await Promise.race([jumped, openingSuperseded, timeout]);
+}
+
+// The page is ready for reading, but highlights aren't in yet, and their notes make the
+// chapter longer. Go to the same percentage again then, unless the page was scrolled.
+async function restoreBeforeLoad(percent) {
+    const mainContainer = document.getElementById('main');
+    const { top, range } = scrollToPercent(percent);
+    let scrolled = false;
+    const onScroll = () => { scrolled ||= Math.abs(mainContainer.scrollTop - top) > 2; };
+    mainContainer.addEventListener('scroll', onScroll, { passive: true });
+    await highlightsReady;
     mainContainer.removeEventListener('scroll', onScroll);
+    const grew = mainContainer.scrollHeight - mainContainer.clientHeight !== range;
+    if (grew && !scrolled && !latestJump && !activeInlineEditor) scrollToPercent(percent);
+}
 
-    // Only restore if we're on the same chapter that was saved
-    if (progress && !latestJump && progress.chapter_index === chapterIndex && progress.scroll_percent > 0.01) {
-        pinScrollUntilSettled(progress.scroll_percent);
+async function restoreAfterLoad() {
+    await pageLoaded;
+    const progress = await Promise.race([loadSavedProgress(), openingSuperseded]);
+    // Don't scroll away from a note being edited. Nothing is saved in the meantime.
+    while (activeInlineEditor && !latestJump) {
+        await Promise.race([new Promise(resolve => { onEditorClosed = resolve; }), openingSuperseded]);
     }
+    if (!latestJump && isSavedHere(progress)) scrollToPercent(progress.scroll_percent);
+}
+
+// Only restore if we're on the same chapter that was saved
+function isSavedHere(progress) {
+    return progress.chapter_index === chapterIndex && progress.scroll_percent > 0.01;
+}
+
+async function restoreScrollPosition(linkJump) {
+    if (linkJump) await openLink(linkJump);
+    else if (!canRestoreBeforeLoad()) await restoreAfterLoad();
+    else if (isSavedHere(READER.savedProgress)) restoreBeforeLoad(READER.savedProgress.scroll_percent);
+
     await pageLoaded;
     if (linkJump || latestJump) {
         await anchorJump; // repeats an anchor jump made before the images were in
@@ -2076,7 +2042,7 @@ async function restoreScrollPosition(linkJump) {
 function progressPayload() {
     return JSON.stringify({
         chapter_index: chapterIndex,
-        scroll_percent: pinnedPercent ?? getScrollPercent(),
+        scroll_percent: getScrollPercent(),
         total_chapters: totalChapters
     });
 }
@@ -2343,7 +2309,7 @@ function scrollToCurrentMatch(opening = false) {
     } else {
         top = main.scrollTop + rect.top - (main.clientHeight - rect.height) / 2;
     }
-    if (releasePinToReach(top) && !opening) startReaderJump('search');
+    if (canScrollTo(top) && !opening) startReaderJump('search');
 
     if (useHighlightAPI) main.scrollTo({ top, behavior: 'smooth' });
     // Native, so it also scrolls code listings and tables the match is inside
@@ -2360,7 +2326,7 @@ function refreshSearchMatches() {
 // ---- Cross-chapter search via server ----
 // `opening`: for the page's own URL rather than a request made on the page.
 async function performSearch(query, opening = false) {
-    const jumpBefore = latestJump;
+    const jumpBefore = opening ? null : latestJump; // it may be older than this call when opening
     clearInChapterHighlights();
     searchRanges = [];
     searchCurrentIndex = -1;
@@ -2544,11 +2510,11 @@ async function restoreSearch() {
         await new Promise(resolve => setTimeout(resolve, 200));
         await performSearch(query, true);
         const si = parseInt(params.get('si'));
-        if (!isNaN(si) && si < flatResults.length && !latestJump) {
+        if (!isNaN(si) && si < flatResults.length) {
             searchCurrentIndex = si;
             updateSearchUI();
             highlightActiveResult();
-            scrollToCurrentMatch(true);
+            if (!latestJump) scrollToCurrentMatch(true);
         }
     }
 }
