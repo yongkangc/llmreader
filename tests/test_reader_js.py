@@ -15,7 +15,7 @@ FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "fin
              "setupTocScrollSpy", "releasePinnedScroll", "collectSearchRuns", "highlightInChapter",
              "clearInChapterHighlights", "markCurrentMatch", "refreshSearchMatches",
              "scrollReaderTo", "pausePinnedScroll", "openInlineEditor", "handleReadingKeys",
-             "lowercaseWithOffsets", "revealSideways", "scrollToCurrentMatch"]
+             "lowercaseWithOffsets", "releasePinToReach", "scrollToCurrentMatch"]
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
 
@@ -266,16 +266,19 @@ def test_arriving_from_outside_the_book_needs_no_request(referrer):
     "navigationType = 'reload'", "navigationType = 'back_forward'", "document.wasDiscarded = true",
 ])
 def test_reload_and_reused_pages_restore_the_servers_position(setup):
-    # The outgoing page's last save (70%) reached the server after this page was rendered.
-    steps = f"{setup}; restoreScrollPosition(null); saveProgress(true)"
+    # The outgoing page's last save (70%) reaches the server after this page was rendered,
+    # maybe only while its images are loading, so ask after that.
+    steps = f"{setup}; restoreScrollPosition(null); await settled(); saveProgress(true)"
+    assert open_chapter(steps, "[main.scrollTop, sent, scrollRestored]") == [0, [], False]
+    steps += "; await load(); saveProgress(true)"
     assert open_chapter(steps, "[main.scrollTop, sent, scrollRestored]") == [0, [["read"]], False]
-    steps += "; await respond(0, true, false, { chapter_index: 0, scroll_percent: 0.7 }); await load(); saveProgress(true)"
+    steps += "; await respond(0, true, false, { chapter_index: 0, scroll_percent: 0.7 }); saveProgress(true)"
     assert open_chapter(steps, "[main.scrollTop, sent]") == [700, [["read"], ["beacon", 0.7]]]
 
 
 @pytest.mark.parametrize("failure", ["respond(0, false)", "disconnect(0)"])
 def test_failed_position_request_falls_back_to_the_rendered_one(failure):
-    steps = f"navigationType = 'reload'; restoreScrollPosition(null); await {failure}"
+    steps = f"navigationType = 'reload'; restoreScrollPosition(null); await load(); await {failure}"
     assert open_chapter(steps, "main.scrollTop") == 200
 
 
@@ -614,18 +617,14 @@ def library_search(monkeypatch, tmp_path):
     server.load_book_cached.cache_clear()
 
 
-@pytest.mark.parametrize("left, expected", [(100, 0), (900, 650), (-80, -330)])
-@pytest.mark.parametrize("kind", ["range", "element"])
-def test_matches_in_wide_content_are_revealed_sideways(kind, left, expected):
-    steps = f"""
-        const box = (left, width) => () => ({{ left, right: left + width, width }});
-        const article = {{ id: 'chapterContent', scrollWidth: 9999, clientWidth: 1, scrollLeft: 0 }};
-        const listing = {{ scrollWidth: 2000, clientWidth: 600, scrollLeft: 0,
-            getBoundingClientRect: box(0, 600), parentElement: article }};
-        const line = {{ scrollWidth: 0, clientWidth: 0, parentElement: listing }};
-        const rect = box({left}, 100);
-        const match = '{kind}' === 'range'
-            ? {{ startContainer: {{ parentElement: line }}, getBoundingClientRect: rect }}
-            : {{ scrollWidth: 0, clientWidth: 0, parentElement: listing, getBoundingClientRect: rect }};
-        revealSideways(match)"""
-    assert run_js(f"(() => {{ {steps}; return [listing.scrollLeft, article.scrollLeft]; }})()") == [expected, 0]
+def test_search_without_the_highlight_api_scrolls_natively():
+    # Native scrolling also reveals matches clipped by a code listing's own scroll area.
+    steps = """restoreScrollPosition(null); await settled();
+        globalThis.useHighlightAPI = false;
+        const calls = [];
+        globalThis.markCurrentMatch = () => ({
+            getBoundingClientRect: () => ({ top: 500, height: 20 }),
+            scrollIntoView: options => calls.push(options),
+        });
+        scrollToCurrentMatch()"""
+    assert open_chapter(steps, "[calls, pinnedPercent]") == [[{"behavior": "smooth", "block": "center"}], None]

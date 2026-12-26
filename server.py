@@ -18,7 +18,7 @@ from functools import lru_cache
 from typing import Optional, Dict, List, Any
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import parse_qs, quote
+from urllib.parse import quote
 
 from fastapi import FastAPI, Request, HTTPException, UploadFile, File, Form
 from fastapi.responses import HTMLResponse, FileResponse, Response, RedirectResponse
@@ -222,20 +222,8 @@ async def lifespan(_: FastAPI):
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 templates = Jinja2Templates(directory="templates")
 
-
-class VersionedStaticFiles(StaticFiles):
-    """Static files, cached forever when requested by their current fingerprint."""
-
-    async def get_response(self, path: str, scope):
-        response = await super().get_response(path, scope)
-        version = parse_qs(scope.get("query_string", b"").decode("latin-1")).get("v")
-        if version == [templates.env.globals["asset_version"]] and response.status_code in (200, 206, 304):
-            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
-        return response
-
-
 # Mount static files directory
-app.mount("/static", VersionedStaticFiles(directory="static"), name="static")
+app.mount("/static", StaticFiles(directory="static"), name="static")
 
 
 

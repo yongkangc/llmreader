@@ -165,15 +165,6 @@ def test_reader_page_embeds_saved_position(library):
     assert "no-cache" in page.headers["cache-control"]
 
 
-def test_only_currently_versioned_static_files_are_immutable(library):
-    client, _ = library
-    version = server.templates.env.globals["asset_version"]
-    current = client.get(f"/static/theme.css?v={version}")
-    assert "immutable" in current.headers["cache-control"]
-    for query in ["", "?v=stale", "?v="]:
-        assert "immutable" not in client.get(f"/static/theme.css{query}").headers.get("cache-control", "")
-
-
 def test_sized_images_are_lazy_loaded_unsized_are_not():
     html = '<img src="a" width="1" height="2"><img src="b"><img loading="eager" width="1" height="1" src="c">'
     out = server.lazy_load_sized_images(html)

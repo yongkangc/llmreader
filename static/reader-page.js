@@ -1885,14 +1885,19 @@ function pausePinnedScroll() {
     scrollRatio = null; // nor may a resize (e.g. the on-screen keyboard) put it back
 }
 
-// Scroll to a spot the reader asked for. The layout may change before the scroll gets
-// going, so don't let that put the pinned position back, unless nothing will move.
-function scrollReaderTo(top, behavior = 'smooth') {
+// Call before scrolling to a spot the reader asked for. The layout may change before
+// the scroll gets going, so don't let that put the pinned position back, unless
+// nothing will move.
+function releasePinToReach(top) {
     const mainContainer = document.getElementById('main');
     const range = mainContainer.scrollHeight - mainContainer.clientHeight;
     const target = Math.min(range, Math.max(0, top));
     if (Math.abs(target - mainContainer.scrollTop) > 2) releasePinnedScroll();
-    mainContainer.scrollTo({ top: target, behavior });
+}
+
+function scrollReaderTo(top, behavior = 'smooth') {
+    releasePinToReach(top);
+    document.getElementById('main').scrollTo({ top, behavior });
 }
 
 function applyPinnedScroll() {
@@ -1957,11 +1962,12 @@ function cameFromOutsideBook() {
 // The position rendered into the page is current when arriving from elsewhere. Coming
 // from this book (or a reload of it) the page can be rendered before the outgoing
 // one's last save arrives, and back/forward or restored tabs may reuse old HTML, so
-// those ask the server.
+// those ask the server, once loaded to give that save time to land.
 async function loadSavedProgress() {
     const navigation = performance.getEntriesByType('navigation')[0];
     const isRendered = navigation?.type === 'navigate' && !document.wasDiscarded && cameFromOutsideBook();
     if (isRendered) return READER.savedProgress;
+    await pageLoaded;
     try {
         const response = await fetch(`${READER.root}/api/books/${bookId}/progress`);
         if (response.ok) return await response.json();
@@ -2010,10 +2016,8 @@ async function restoreScrollPosition(linkJump) {
     }
 
     const progress = await loadSavedProgress();
-    // Only restore if we're on the same chapter that was saved, and the reader
-    // hasn't already started scrolling while a slow request was in flight.
-    const hasScrolled = document.getElementById('main').scrollTop > 0;
-    if (progress.chapter_index === chapterIndex && progress.scroll_percent > 0.01 && !hasScrolled) {
+    // Only restore if we're on the same chapter that was saved
+    if (progress.chapter_index === chapterIndex && progress.scroll_percent > 0.01) {
         pinScrollUntilSettled(progress.scroll_percent);
     }
     await pageLoaded;
@@ -2272,25 +2276,18 @@ function markCurrentMatch() {
     return spans[0] || null;
 }
 
-// Bring a match into view inside wide code listings and tables, which scroll sideways.
-function revealSideways(match) {
-    let el = match.startContainer ? match.startContainer.parentElement : match;
-    for (; el && el.id !== 'chapterContent'; el = el.parentElement) {
-        if (el.scrollWidth <= el.clientWidth) continue;
-        const box = el.getBoundingClientRect();
-        const rect = match.getBoundingClientRect();
-        if (rect.left >= box.left && rect.right <= box.right) continue;
-        el.scrollLeft += rect.left - box.left - Math.max(0, (box.width - rect.width) / 2);
-    }
-}
-
 function scrollToCurrentMatch() {
     const match = markCurrentMatch();
     if (!match) return;
 
-    revealSideways(match);
-    const rect = match.getBoundingClientRect();
     const main = document.getElementById('main');
+    const rect = match.getBoundingClientRect();
+    if (!useHighlightAPI) {
+        // Native, so it also scrolls code listings and tables the match is inside
+        releasePinToReach(main.scrollTop + rect.top - (main.clientHeight - rect.height) / 2);
+        match.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return;
+    }
     // Land the match in the visible area below the search bar/results panel, not under it.
     const panel = document.getElementById('searchResultsPanel');
     const bar = document.getElementById('searchContainer');

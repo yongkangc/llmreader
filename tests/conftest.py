@@ -1,4 +1,9 @@
 import os
+import sys
+from pathlib import Path
+
+# Make the app importable however pytest is started.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 # Keep tests independent of the deployment .env (load_dotenv never overrides
 # variables that are already set).
