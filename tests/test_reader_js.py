@@ -11,7 +11,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "static" / "reader-page.js"
 FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "findActiveSection",
              "progressPayload", "saveProgress", "saveOpenedChapter", "getRangeOffsets", "createRangeFromOffsets", "getTextNodesInRange", "applyFontSettings", "saveReopenedPage", "scrollToPercent",
              "canShowBeforeLoad", "loadSavedProgress", "isSavedHere",
-             "overallPercentFor", "restoreScrollPosition",
+             "overallPercentFor", "linksToSpot", "restoreScrollPosition",
              "trackScrollRatio", "keepPositionOnResize", "cameFromOutsideBook",
              "setupTocScrollSpy", "collectSearchRuns", "highlightInChapter",
              "clearInChapterHighlights", "markCurrentMatch", "refreshSearchMatches",
@@ -88,7 +88,7 @@ let sectionOffsetsStale = true, activeInlineEditor = null, notesPending = false,
 const sectionWeights = null;
 const sent = [], requests = [];
 console.error = () => {};
-const getScrollPercent = () => position ?? main.scrollTop / (main.scrollHeight - main.clientHeight);
+const getScrollPercent = () => position ?? main.scrollTop / Math.max(1, main.scrollHeight - main.clientHeight);
 const percentOf = body => JSON.parse(body).scroll_percent;
 globalThis.Blob = class { constructor([body]) { this.body = body; } };
 Object.defineProperty(globalThis, 'navigator', { value: { sendBeacon(url, blob) {
@@ -333,6 +333,45 @@ def test_links_to_a_spot_ignore_the_saved_position(link, referrer):
     assert open_chapter(f"{steps}; await load(); scrollBy(600); saveProgress(true)", "sent") == [["beacon", 0.6]]
 
 
+@pytest.mark.parametrize("steps", [
+    "{pick}; await load()",  # while images are loading: the position isn't even requested
+    "await load(); {pick}; await {position}; await wait(120)",
+    "await load(); await {position}; {pick}; await wait(120)",
+])
+def test_a_section_picked_while_loading_is_kept(steps):
+    steps = steps.format(pick="window.location.hash = '#section'; scrollBy(700)",
+                         position="respond(0, true, false, { chapter_index: 0, scroll_percent: 0.18 })")
+    steps = f"navigationType = 'reload'; restoreScrollPosition(); await settled(); {steps}; saveProgress(true)"
+    assert open_chapter(steps, "[main.scrollTop, sent.at(-1)]") == [700, ["beacon", 0.7]]
+
+
+def test_a_chapter_that_needs_its_notes_to_scroll_keeps_its_saved_position():
+    steps = """notesPending = true; let showNotes; growTo(100);
+        highlightsReady = new Promise(resolve => { showNotes = async () => {
+            growTo(1100); notesPending = false; resolve(); await settled();
+        }; });
+        navigationType = 'reload'; restoreScrollPosition(); await load();
+        await respond(0, true, false, { chapter_index: %d, scroll_percent: 0.4 }); await wait(120); saveProgress(true)"""
+    assert open_chapter(steps % 0, "sent") == [["read"]]
+    assert open_chapter(f"{steps % 0}; await showNotes(); saveProgress(true)", "[main.scrollTop, sent]") \
+        == [400, [["read"], ["beacon", 0.4]]]
+    # Opening another chapter than the saved one is recorded without waiting.
+    assert open_chapter(steps % 1, "sent") == [["read"], ["beacon", 0]]
+
+
+@pytest.mark.parametrize("notes, expected", [([], False), ([""], False), ([None, " \n"], False), (["", "note"], True)])
+def test_only_notes_that_will_be_shown_are_waited_for(notes, expected):
+    declaration = re.search(r"^let (notesPending = .*);$", SCRIPT.read_text(encoding="utf-8"), re.M).group(1)
+    highlights = json.dumps([{"note": note} for note in notes])
+    assert run_js(f"(READER.highlights = {highlights}, {declaration})") is expected
+
+
+def test_the_end_of_a_book_without_notes_is_saved_at_once():
+    # Leaving before the highlights arrive, which could be too late.
+    steps = "highlightsReady = new Promise(() => {}); scrollRestored = true; scrollBy(1000); saveProgress(true)"
+    assert open_chapter(steps, "sent") == [["beacon", 1]]
+
+
 # The end of the chapter is reached while its notes, which double its height, are still to come.
 LATE_NOTES = """notesPending = true; let showNotes;
     highlightsReady = new Promise(resolve => { showNotes = async (height = 2100) => {
@@ -344,11 +383,12 @@ LATE_NOTES = """notesPending = true; let showNotes;
 def test_the_end_of_a_book_is_not_saved_before_its_notes_are_shown():
     # That would mark the book completed for good.
     assert open_chapter(LATE_NOTES, "[getScrollPercent(), sent]") == [1, []]
-    assert open_chapter(f"{LATE_NOTES}; await showNotes()", "sent") == [["fetch", 0.5]]
+    assert open_chapter(f"{LATE_NOTES}; await showNotes()", "sent") == [["fetch", 0.5], ["beacon", 0.5]]
 
 
-def test_the_end_of_a_book_without_notes_is_saved_once_that_is_known():
-    assert open_chapter(f"{LATE_NOTES}; await showNotes(1100)", "sent") == [["fetch", 1]]
+def test_the_end_of_a_book_is_saved_once_its_notes_are_shown():
+    # A save made on hiding the page stays one that outlives it.
+    assert open_chapter(f"{LATE_NOTES}; await showNotes(1100)", "sent") == [["fetch", 1], ["beacon", 1]]
 
 
 def test_other_positions_are_saved_while_notes_are_pending():

@@ -1953,8 +1953,8 @@ function requestProgressUpdate() {
 // be saved: the position isn't the reader's yet, or missing images make the chapter
 // so short that its end looks reached (which marks the book completed for good).
 let scrollRestored = false;
-// Missing notes make it look shorter too, see saveProgress
-let notesPending = true;
+// Notes still to be shown make it look shorter too, see saveProgress
+let notesPending = READER.highlights.some(({ note }) => note?.trim());
 highlightsReady.then(() => { notesPending = false; });
 
 function scrollToPercent(percent) {
@@ -2002,19 +2002,26 @@ function isSavedHere(progress) {
     return progress?.chapter_index === chapterIndex && progress.scroll_percent > 0.01;
 }
 
+// Whether the URL targets a specific spot: a TOC/highlight anchor or a search hit. The
+// reader can pick one while the page is still loading.
+function linksToSpot() {
+    return !!window.location.hash || new URLSearchParams(window.location.search).has('search');
+}
+
 async function restoreScrollPosition() {
-    // Don't restore if the URL targets a specific spot: a TOC/highlight anchor or a search hit
-    const isLink = window.location.hash || new URLSearchParams(window.location.search).has('search');
-    if (!isLink && canShowBeforeLoad()) {
+    if (canShowBeforeLoad()) {
         await highlightsReady; // notes make the chapter longer
-        if (isSavedHere(READER.savedProgress)) scrollToPercent(READER.savedProgress.scroll_percent);
-    } else if (!isLink) {
+        if (!linksToSpot() && isSavedHere(READER.savedProgress)) scrollToPercent(READER.savedProgress.scroll_percent);
+    } else {
         await pageLoaded;
-        const progress = await loadSavedProgress();
+        const progress = linksToSpot() ? null : await loadSavedProgress();
         if (isSavedHere(progress)) {
             // Small delay to ensure content is fully rendered
             await new Promise(resolve => setTimeout(resolve, 100));
-            scrollToPercent(progress.scroll_percent);
+            // Without its notes the chapter may fit the window, which would be saved as 0%
+            const main = document.getElementById('main');
+            if (notesPending && main.scrollHeight <= main.clientHeight) await highlightsReady;
+            if (!linksToSpot()) scrollToPercent(progress.scroll_percent);
         }
     }
     await pageLoaded;
@@ -2038,7 +2045,7 @@ function saveProgress(finalSave = false) {
     if (!scrollRestored) return;
     // This would mark the book completed for good, but maybe its end only looks reached.
     if (notesPending && overallPercentFor(getScrollPercent()) >= 100) {
-        highlightsReady.then(() => saveProgress());
+        highlightsReady.then(() => saveProgress(finalSave));
         return;
     }
     const url = `${READER.root}/api/books/${bookId}/progress`;
