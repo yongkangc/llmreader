@@ -11,7 +11,8 @@ SCRIPT = Path(__file__).resolve().parents[1] / "static" / "reader-page.js"
 FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "findActiveSection",
              "progressPayload", "saveProgress", "saveReopenedPage", "applyPinnedScroll",
              "pinScrollUntilSettled", "loadSavedProgress", "scrollSettled", "restoreScrollPosition",
-             "trackScrollRatio", "keepPositionOnResize"]
+             "trackScrollRatio", "keepPositionOnResize", "cameFromSameBook", "findLinkJump",
+             "setupTocScrollSpy"]
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
 
@@ -206,16 +207,16 @@ const main = {
 const emit = type => (listeners[type] ?? []).slice().forEach(f => f());
 const scrollBy = delta => { main.scrollTop += delta; emit('scroll'); };
 const resizers = new Set();
-class ResizeObserver {
+globalThis.ResizeObserver = class {
     constructor(f) { this.f = f; }
     observe() { resizers.add(this.f); }
     disconnect() { resizers.delete(this.f); }
-}
+};
 const growTo = height => { main.scrollHeight = height; resizers.forEach(f => f()); emit('scroll'); };
-const document = { getElementById: () => main, wasDiscarded: false };
+const document = { getElementById: () => main, wasDiscarded: false, referrer: '' };
 let navigationType = 'navigate';
 Object.defineProperty(globalThis, 'performance', { value: { getEntriesByType: () => [{ type: navigationType }] } });
-const window = { location: { hash: '', search: '' } };
+const window = { location: { hash: '', search: '', href: 'https://host/x/read/b%20k/0?search=a#s' } };
 const updateReadingProgress = () => {};
 let scrollRatio = null, resizing = false, frames = [];
 const requestAnimationFrame = f => frames.push(f);
@@ -232,16 +233,26 @@ def open_chapter(steps: str, result: str):
 
 
 def test_ordinary_navigation_restores_without_a_request():
-    assert open_chapter("await restoreScrollPosition(linkJump)", "[main.scrollTop, sent, scrollRestored]") \
+    assert open_chapter("await restoreScrollPosition(null)", "[main.scrollTop, sent, scrollRestored]") \
         == [200, [], True]
 
 
+@pytest.mark.parametrize("referrer", [
+    "https://host/x/", "https://host/x/highlights", "https://host/x/read/other/0", "https://host/x/read/b/0",
+])
+def test_arriving_from_outside_the_book_needs_no_request(referrer):
+    steps = f"document.referrer = '{referrer}'; await restoreScrollPosition(null)"
+    assert open_chapter(steps, "[main.scrollTop, sent]") == [200, []]
+
+
 @pytest.mark.parametrize("setup", [
+    "document.referrer = 'https://host/x/read/b%20k/0?search=a&si=2'",
+    "document.referrer = 'https://host/x/read/b%20k/7'",
     "navigationType = 'reload'", "navigationType = 'back_forward'", "document.wasDiscarded = true",
 ])
 def test_reload_and_reused_pages_restore_the_servers_position(setup):
     # The outgoing page's last save (70%) reached the server after this page was rendered.
-    steps = f"{setup}; restoreScrollPosition(linkJump); saveProgress(true)"
+    steps = f"{setup}; restoreScrollPosition(null); saveProgress(true)"
     assert open_chapter(steps, "[main.scrollTop, sent, scrollRestored]") == [0, [["read"]], False]
     steps += "; await respond(0, true, false, { chapter_index: 0, scroll_percent: 0.7 }); saveProgress(true)"
     assert open_chapter(steps, "[main.scrollTop, sent]") == [700, [["read"], ["beacon", 0.7]]]
@@ -249,12 +260,12 @@ def test_reload_and_reused_pages_restore_the_servers_position(setup):
 
 @pytest.mark.parametrize("failure", ["respond(0, false)", "disconnect(0)"])
 def test_failed_position_request_falls_back_to_the_rendered_one(failure):
-    steps = f"navigationType = 'reload'; restoreScrollPosition(linkJump); await {failure}"
+    steps = f"navigationType = 'reload'; restoreScrollPosition(null); await {failure}"
     assert open_chapter(steps, "main.scrollTop") == 200
 
 
 def test_position_is_held_through_taps_and_layout_changes():
-    steps = """await restoreScrollPosition(linkJump);
+    steps = """await restoreScrollPosition(null);
         ['pointerdown', 'keydown', 'click'].forEach(emit); growTo(5100); growTo(10100)"""
     assert open_chapter(steps, "[main.scrollTop, resizers.size]") == [2000, 1]
     # Content outside the chapter (e.g. the search bar) can change the range too.
@@ -265,23 +276,80 @@ def test_position_is_held_through_taps_and_layout_changes():
 
 
 def test_scrolling_takes_over_the_held_position():
-    steps = "await restoreScrollPosition(linkJump); growTo(2100); scrollBy(-100); growTo(4100); saveProgress(true)"
+    steps = "await restoreScrollPosition(null); growTo(2100); scrollBy(-100); growTo(4100); saveProgress(true)"
     assert open_chapter(steps, "[main.scrollTop, sent]") == [300, [["beacon", 0.075]]]
 
 
-@pytest.mark.parametrize("link", ["hash = '#highlight-x'", "hash = '#section'", "search = '?search=word&si=2'"])
-def test_links_to_a_spot_save_nothing_until_they_land(link):
-    steps = f"window.location.{link}; restoreScrollPosition(linkJump)"
+# Each kind of link, and the jump it depends on.
+LINKS = [("hash = '#highlight-x'", "highlight"), ("hash = '#section'", "anchor"), ("search = '?search=word'", "search")]
+
+
+@pytest.mark.parametrize("link, target", LINKS)
+def test_links_to_a_spot_save_nothing_until_they_land(link, target):
+    steps = f"window.location.{link}; restoreScrollPosition(findLinkJump({{ {target}: linkJump }}))"
     for progress_step in ["saveProgress(true)", "await load(); saveProgress(true)",
-                          "await land(); main.scrollTop = 150; saveProgress(true)"]:
+                          "await land(); scrollBy(150); saveProgress(true)"]:
         steps += "; " + progress_step
         assert open_chapter(steps, "sent") == []
-    steps += "; main.scrollTop = 600; emit('scrollend'); await settled(); saveProgress(true)"
+    steps += "; scrollBy(450); emit('scrollend'); await settled(); saveProgress(true)"
     assert open_chapter(steps, "sent") == [["beacon", 0.6]]
 
 
+@pytest.mark.parametrize("link, target", LINKS)
+def test_links_ignore_stalled_requests_they_do_not_need(link, target):
+    steps = f"""window.location.{link};
+        const stalled = new Promise(() => {{}});
+        const jumps = {{ highlight: stalled, anchor: stalled, search: stalled, {target}: linkJump }};
+        restoreScrollPosition(findLinkJump(jumps));
+        await load(); await land(); scrollBy(600); emit('scrollend'); await settled(); saveProgress(true)"""
+    assert open_chapter(steps, "sent") == [["beacon", 0.6]]
+
+
+def test_failed_jump_does_not_block_saving():
+    steps = """window.location.hash = '#highlight-"]'; restoreScrollPosition(Promise.reject(new Error('bad id')));
+        await load(); emit('scrollend'); await settled()"""
+    assert open_chapter(steps, "scrollRestored") is True
+
+
+@pytest.mark.parametrize("referrer, expected", [("https://host/x/read/100%/1", True), ("https://host/x/", False)])
+def test_book_names_that_are_not_valid_url_escapes(referrer, expected):
+    steps = f"window.location.href = 'https://host/x/read/100%/0'; document.referrer = '{referrer}'"
+    assert open_chapter(steps, "cameFromSameBook()") is expected
+
+
+def test_jump_settles_without_scrollend_once_the_position_is_still():
+    steps = """let done = false; scrollSettled().then(() => { done = true; });
+        const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+        const moving = setInterval(() => { main.scrollTop += 5; }, 20);
+        await wait(400); const whileMoving = done; clearInterval(moving); await wait(400)"""
+    assert open_chapter(steps, "[whileMoving, done]") == [False, True]
+
+
+def test_scroll_spy_follows_anchors_moved_by_search_results():
+    steps = """
+        const observed = new Map();
+        globalThis.ResizeObserver = class { constructor(f) { this.f = f; } observe(el) { observed.set(el, this.f); } };
+        READER.chapterHref = 'c';
+        const container = {}, content = { parentElement: container }, tops = { a: 0, b: 500 };
+        let active;
+        const anchors = {};
+        for (const id in tops) anchors[id] = { getBoundingClientRect: () => ({ top: tops[id] - main.scrollTop }) };
+        document.getElementById = id => ({ main, chapterContent: content, ...anchors })[id];
+        document.querySelectorAll = () => ['a', 'b'].map(id => ({ id, href: `c#${id}` }));
+        globalThis.tocLinkHref = link => link.href;
+        globalThis.activateTOCLink = link => { active = link.id; };
+        main.contains = () => true;
+        main.getBoundingClientRect = () => ({ top: 0 });
+        setupTocScrollSpy();
+        const scrollTo = top => { main.scrollTop = top; emit('scroll'); nextFrame(); return active; };
+        const seen = [scrollTo(400), scrollTo(480)];
+        tops.b += 300; observed.get(container)(); // the search panel opens above the chapter
+        seen.push(scrollTo(490), scrollTo(780))"""
+    assert open_chapter(steps, "seen") == ["a", "b", "a", "b"]
+
+
 def test_resize_before_any_scroll_event_keeps_the_restored_position():
-    steps = "await restoreScrollPosition(linkJump); keepPositionOnResize(); await load(); nextFrame(); nextFrame()"
+    steps = "await restoreScrollPosition(null); keepPositionOnResize(); await load(); nextFrame(); nextFrame()"
     assert open_chapter(steps, "main.scrollTop") == 200
 
 

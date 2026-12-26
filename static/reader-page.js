@@ -50,7 +50,8 @@ function findAndGo(filename) {
     }
 }
 
-function scrollToAnchor() {
+// Resolves once the scroll has started.
+async function scrollToAnchor() {
     // Check if there's a hash in the URL
     const hash = window.location.hash;
     if (hash) {
@@ -59,28 +60,27 @@ function scrollToAnchor() {
         const targetElement = document.getElementById(elementId);
 
         if (targetElement) {
+            await new Promise(resolve => setTimeout(resolve, 100));
+
             // Scroll within the #main container, not the window
+            const mainContainer = document.getElementById('main');
+            const containerRect = mainContainer.getBoundingClientRect();
+            const targetRect = targetElement.getBoundingClientRect();
+
+            // Calculate the scroll position: current scroll + target position relative to container
+            const scrollTo = mainContainer.scrollTop + (targetRect.top - containerRect.top) - 20; // 20px offset from top
+
+            // Smooth scroll within the container
+            mainContainer.scrollTo({
+                top: scrollTo,
+                behavior: 'smooth'
+            });
+
+            // Add a temporary highlight to show where we scrolled
+            targetElement.style.backgroundColor = 'rgba(52, 152, 219, 0.2)';
             setTimeout(() => {
-                const mainContainer = document.getElementById('main');
-                const containerRect = mainContainer.getBoundingClientRect();
-                const targetRect = targetElement.getBoundingClientRect();
-
-                // Calculate the scroll position: current scroll + target position relative to container
-                const scrollTo = mainContainer.scrollTop + (targetRect.top - containerRect.top) - 20; // 20px offset from top
-
-                // Smooth scroll within the container
-                mainContainer.scrollTo({
-                    top: scrollTo,
-                    behavior: 'smooth'
-                });
-
-                // Add a temporary highlight to show where we scrolled
-                targetElement.style.backgroundColor = 'rgba(52, 152, 219, 0.2)';
-                setTimeout(() => {
-                    targetElement.style.backgroundColor = '';
-                }, 2000);
-            }, 100);
-        } else {
+                targetElement.style.backgroundColor = '';
+            }, 2000);
         }
     }
 }
@@ -174,7 +174,7 @@ function findActiveSection(sections, position) {
 
 // Scroll-spy: keep the TOC in sync with the section being read when one file
 // holds several TOC entries (e.g. a whole book in a single chapter).
-(function setupTocScrollSpy() {
+function setupTocScrollSpy() {
     const main = document.getElementById('main');
     if (!main) return;
 
@@ -215,10 +215,11 @@ function findActiveSection(sections, position) {
         }
     }
 
-    // Typography, images, notes and window size all move anchors by resizing the chapter.
+    // Anchors move when typography, images, notes or the window resize the chapter, and
+    // when the search results above it resize the container around both.
     const resizeObserver = new ResizeObserver(() => { offsetsStale = true; });
-    resizeObserver.observe(main);
-    resizeObserver.observe(document.getElementById('chapterContent'));
+    const content = document.getElementById('chapterContent');
+    [main, content.parentElement, content].forEach(el => resizeObserver.observe(el));
 
     function revealLinkIfHidden(link) {
         const sidebar = document.getElementById('sidebar');
@@ -236,17 +237,18 @@ function findActiveSection(sections, position) {
             requestAnimationFrame(update);
         }
     }, { passive: true });
-})();
+}
+setupTocScrollSpy();
 
 // Mark the current TOC entry right away.
 updateActiveTOCItem();
 
 // Call scrollToAnchor when the page loads. Without an anchor the scroll-spy may
 // already be tracking the restored position, so leave the TOC to it.
-window.addEventListener('load', () => {
+const anchorJump = pageLoaded.then(() => {
     if (!window.location.hash) return;
-    scrollToAnchor();
     updateActiveTOCItem();
+    return scrollToAnchor();
 });
 
 // Also call scrollToAnchor when navigating within the same page (hash changes)
@@ -1911,12 +1913,25 @@ function pinScrollUntilSettled(percent) {
     });
 }
 
-// The position rendered into the page is current for an ordinary navigation. A
-// reload can be rendered before the outgoing page's last save arrives, and
-// back/forward or restored tabs may reuse old HTML, so those ask the server.
+// Whether this page was opened from another page of the same book.
+function cameFromSameBook() {
+    if (!document.referrer) return false;
+    // Reader URLs are {root}/read/{book}/{chapter}, so siblings share a directory.
+    const bookUrl = url => {
+        const { href } = new URL('.', url);
+        try { return decodeURI(href); } catch (e) { return href; } // e.g. a bare % in the name
+    };
+    return bookUrl(document.referrer) === bookUrl(window.location.href);
+}
+
+// The position rendered into the page is current when arriving from elsewhere, e.g.
+// the library. Coming from this book (or a reload of it) the page can be rendered
+// before the outgoing one's last save arrives, and back/forward or restored tabs
+// may reuse old HTML, so those ask the server.
 async function loadSavedProgress() {
     const navigation = performance.getEntriesByType('navigation')[0];
-    if (navigation?.type === 'navigate' && !document.wasDiscarded) return READER.savedProgress;
+    const isRendered = navigation?.type === 'navigate' && !document.wasDiscarded && !cameFromSameBook();
+    if (isRendered) return READER.savedProgress;
     try {
         const response = await fetch(`${READER.root}/api/books/${bookId}/progress`);
         if (response.ok) return await response.json();
@@ -1926,21 +1941,39 @@ async function loadSavedProgress() {
     return READER.savedProgress;
 }
 
-// Resolves when the smooth scroll of a jump has landed (or there was nothing to scroll).
+// Resolves when the smooth scroll of a jump has landed, or there was nothing to scroll.
 function scrollSettled() {
     return new Promise(resolve => {
-        document.getElementById('main').addEventListener('scrollend', resolve, { once: true });
-        setTimeout(resolve, 1500);
+        const main = document.getElementById('main');
+        let lastTop = main.scrollTop;
+        const timer = setInterval(() => {
+            if (main.scrollTop === lastTop) finish();
+            lastTop = main.scrollTop;
+        }, 150);
+        const finish = () => {
+            clearInterval(timer);
+            main.removeEventListener('scrollend', finish);
+            resolve();
+        };
+        main.addEventListener('scrollend', finish);
     });
 }
 
-// `linkJump` settles once the page has started scrolling to the spot its URL targets.
+// The jump this page's URL asks for, or null to resume the saved position. Each
+// link waits only for what it targets.
+function findLinkJump({ search, highlight, anchor }) {
+    if (new URLSearchParams(window.location.search).has('search')) return search;
+    if (window.location.hash.startsWith('#highlight-')) return highlight;
+    return window.location.hash ? anchor : null;
+}
+
+// `linkJump` settles once the page has started scrolling to its target.
 async function restoreScrollPosition(linkJump) {
-    // A TOC/highlight anchor or search hit overrides the saved position
-    if (window.location.hash || new URLSearchParams(window.location.search).has('search')) {
+    if (linkJump) {
         await pageLoaded;
-        // Don't let a stalled request block saving for good
-        await Promise.race([linkJump, new Promise(resolve => setTimeout(resolve, 5000))]);
+        // Neither a stalled request nor a bad link may block saving for good
+        const jumpFailed = err => console.error('Failed to open the linked position:', err);
+        await Promise.race([linkJump.catch(jumpFailed), new Promise(resolve => setTimeout(resolve, 5000))]);
         await scrollSettled();
         scrollRestored = true;
         return;
@@ -2375,6 +2408,6 @@ async function restoreSearch() {
 }
 
 // ===== OPEN AT THE RIGHT POSITION =====
-const linkJump = Promise.all([highlightJump, restoreSearch()]);
+const linkJump = findLinkJump({ search: restoreSearch(), highlight: highlightJump, anchor: anchorJump });
 // Record the opened chapter once its position is restored, so it is never saved as 0%.
 Promise.all([restoreScrollPosition(linkJump), pageLoaded]).then(() => setTimeout(saveProgress, 200));
