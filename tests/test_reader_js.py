@@ -18,7 +18,7 @@ FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "fin
              "openInlineEditor", "closeInlineEditor", "lowercaseWithOffsets",
              "scrollToCurrentMatch", "jumpToAnchor", "scrollToAnchor",
              "performSearch", "restoreSearch", "decodeEscapes", "findAnchorTarget", "findAndGo",
-             "loadHighlights", "showEditedNote", "fetchHighlights", "newestHighlightAt", "addHighlightMarkListeners", "createHighlightInstant", "upsertLoadedHighlight", "findHighlightById",
+             "loadHighlights", "keepSelection", "showEditedNote", "fetchHighlights", "newestHighlightAt", "addHighlightMarkListeners", "createHighlightInstant", "upsertLoadedHighlight", "findHighlightById",
              "removeHighlightLocally", "saveInlineNoteToServer", "normalizeHighlightTags"]
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
@@ -931,6 +931,38 @@ def test_notes_edited_elsewhere_while_highlights_load_are_shown(saved, page, lis
         saveInlineNoteToServer('made', {json.dumps(saved)}); await noted(1, {json.dumps(saved)}); [shown, draft] = {json.dumps(page)};
         await load(); await asked(2, {{ ...made, note: {json.dumps(listed)} }})"""
     assert open_chapter(steps, "[[shown, draft], note(), sent.length]") == [expected, listed, 3]
+
+
+def test_loaded_highlights_keep_the_servers_order():
+    # "later" was made elsewhere over "made": clicking both must pick it, e.g. to delete.
+    steps = f"""{MAKING_HIGHLIGHTS}; loadHighlights(); create(); await created(0); await load();
+        await asked(1, old, made, {{ id: 'later' }})"""
+    assert open_chapter(steps, "loadedHighlights.map(h => h.id)") == ["old", "made", "later"]
+
+
+# "one two" and "three" are two text nodes; highlights are given as [start, end] in "one twothree".
+@pytest.mark.parametrize("ends, highlights, selected", [
+    ([[0, 0], [0, 7]], [[0, 3]], [["one", 0], [" two", 4]]),  # from its start, past the highlight
+    ([[0, 7], [0, 0]], [[0, 3]], [[" two", 4], ["one", 0]]),  # dragged backwards
+    ([[0, 1], [1, 4]], [[2, 9]], [["on", 1], ["ree", 2]]),
+    ([[0, 5], [1, 5]], [[0, 7], [4, 6], [7, 12]], [["tw", 1], ["three", 5]]),  # overlapping ones
+    ([[1, 1], [1, 3]], [[0, 3]], None),  # elsewhere: left alone
+])
+def test_highlights_shown_while_selecting_do_not_change_the_selection(ends, highlights, selected):
+    steps = f"""const {{ index }} = chapter(['one two', 'three']); let set = null;
+        const [anchor, focus] = {json.dumps(ends)}.map(([i, offset]) => [index[i].node, offset]);
+        const selection = {{ anchorNode: anchor[0], anchorOffset: anchor[1], focusNode: focus[0], focusOffset: focus[1],
+            setBaseAndExtent: (a, i, f, j) => {{ set = [[a.data, i], [f.data, j]]; }} }};
+        globalThis.window = {{ getSelection: () => selection }};
+        keepSelection(index, () => {{
+            for (const [start, end] of {json.dumps(highlights)}) wrapIndexedText(index, start, end, () => new Element('i'));
+            // As browsers do for ends in a moved text node
+            for (const end of ['anchor', 'focus']) {{
+                const node = selection[end + 'Node'], parent = node.parentNode;
+                if (parent.name === 'i') {{ selection[end + 'Node'] = parent.parentNode; selection[end + 'Offset'] = 0; }}
+            }}
+        }})"""
+    assert run_js(f"(() => {{ {steps}; return set; }})()") == selected
 
 
 def test_a_late_confirmation_of_a_highlight_does_not_undo_its_note():

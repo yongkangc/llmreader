@@ -1033,10 +1033,9 @@ async function loadHighlights() {
         const newHighlights = savedHighlights.filter(highlight => !findHighlightById(highlight.id));
         const editedHighlights = savedHighlights.filter(highlight => findHighlightById(highlight.id));
         editedHighlights.forEach(showEditedNote);
-        loadedHighlights = [
-            ...newHighlights,
-            ...loadedHighlights.map(known => editedHighlights.find(({ id }) => id === known.id) || known)
-        ];
+        // In the server's order: the newest is last, see newestHighlightAt
+        const savedIds = new Set(savedHighlights.map(({ id }) => id));
+        loadedHighlights = [...loadedHighlights.filter(({ id }) => !savedIds.has(id)), ...savedHighlights];
         editedHighlights.forEach(updateHighlightMarkMetadata);
 
         applyHighlightsToDOM(newHighlights);
@@ -1266,12 +1265,34 @@ function resolveHighlightOffsets(index, highlight) {
     return null;
 }
 
+// Runs `wrap`, which marks text in `index`, without changing what is selected: moving a text
+// node into a mark pushes the ends of a selection out of it, maybe while the reader is dragging.
+function keepSelection(index, wrap) {
+    const selection = window.getSelection();
+    const getEnds = () => [[selection.anchorNode, selection.anchorOffset], [selection.focusNode, selection.focusOffset]];
+    const ends = getEnds();
+    wrap();
+
+    const movedEnds = getEnds();
+    const keptEnds = ends.map(([node, offset], end) => {
+        let i = index.findIndex(entry => entry.node === node);
+        if (i === -1) return movedEnds[end]; // not in the chapter's text
+        while (offset > index[i].node.length) offset -= index[i++].node.length; // it was split
+        return [index[i].node, offset];
+    });
+    const isMoved = keptEnds.some(([node, offset], end) => node !== movedEnds[end][0] || offset !== movedEnds[end][1]);
+    if (isMoved) selection.setBaseAndExtent(...keptEnds[0], ...keptEnds[1]);
+}
+
 // Restore saved highlights with a single walk of the chapter. They are applied in
 // order, so of two overlapping highlights the later one is innermost (clickable).
 function applyHighlightsToDOM(highlights) {
     if (highlights.length === 0) return;
     const index = buildTextIndex(document.getElementById('chapterContent'));
+    keepSelection(index, () => markHighlights(index, highlights));
+}
 
+function markHighlights(index, highlights) {
     for (const highlight of highlights) {
         const offsets = resolveHighlightOffsets(index, highlight);
         if (!offsets) continue;
