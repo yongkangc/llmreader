@@ -9,7 +9,7 @@ import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "static" / "reader-page.js"
 FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "findActiveSection",
-             "progressPayload", "saveProgress", "saveOpenedChapter", "getRangeOffsets", "createRangeFromOffsets", "saveReopenedPage", "scrollToPercent",
+             "progressPayload", "saveProgress", "saveOpenedChapter", "getRangeOffsets", "createRangeFromOffsets", "getTextNodesInRange", "applyFontSettings", "saveReopenedPage", "scrollToPercent",
              "canShowBeforeLoad", "loadSavedProgress", "scrollSettled", "getScrollLayout", "yieldToScrolling", "openLink", "isSavedHere",
              "restoreSavedPosition", "restoreScrollPosition",
              "trackScrollRatio", "keepPositionOnResize", "cameFromOutsideBook", "findLinkJump",
@@ -411,6 +411,19 @@ def test_scroll_spy_follows_anchors_moved_by_switching_notes():
         openInlineEditor(makeNote(), 'i'); tops.b -= 100;
         seen.push(scrollTo(400), scrollTo(300))"""
     assert open_chapter(steps, "seen") == ["a", "b", "b", "a"]
+
+
+def test_scroll_spy_follows_anchors_moved_by_typography():
+    # Lines above and below "b" wrap differently, but the chapter stays as tall: nothing is resized.
+    steps = f"""{SECTIONS}; const seen = [scrollTo(400), scrollTo(480), scrollTo(460)];
+        Object.assign(globalThis, {{
+            currentFontSize: 18, currentFontFamily: 'mono', fontFamilies: {{ mono: 'monospace' }},
+            readerSettings: {{ measure: 66, lineHeight: 1.7 }}, applyReaderTheme() {{}},
+        }});
+        content.style = {{}}; anchors.fontSizeValue = {{}};
+        applyFontSettings(); tops.b -= 31;
+        seen.push(scrollTo(460))"""
+    assert open_chapter(steps, "seen") == ["a", "b", "a", "b"]
 
 
 def test_resize_before_any_scroll_event_keeps_the_restored_position():
@@ -844,8 +857,8 @@ def test_a_highlight_made_while_loading_is_shown_once(answers):
     steps = f"""{HIGHLIGHTS}; navigationType = 'reload';
         const old = {{ id: 'old' }}, made = {{ id: 'made' }};
         Object.assign(globalThis, {{
-            currentSelection: {{ range: {{}}, text: 'made' }}, chapterHref: '', lastHighlightId: null, calculateOffset: () => 0,
-            buildTextIndex: () => [], showUndoToast() {{}}, hideUndoToast() {{}}, applyHighlightToRange: (range, id) => marks.push([id]),
+            currentSelection: {{ range: {{}}, text: 'made' }}, chapterHref: '', lastHighlightId: null,
+            getRangeOffsets: () => null, showUndoToast() {{}}, hideUndoToast() {{}}, applyHighlightToRange: (range, id) => marks.push([id]),
         }});
         window.getSelection = () => ({{ removeAllRanges() {{}} }});
         const created = () => respond(1, true, false, {{ success: true, highlight: made }});
@@ -862,6 +875,63 @@ def test_search_matches_are_only_refreshed_for_highlights_that_moved_them(highli
     assert open_chapter(steps, "refreshed") == refreshes
 
 
+# Paragraphs of the words "one", " two" and " three" in separate text nodes. `select` takes the
+# numbers of the first and last text node with their offsets; `visited` counts nodes walked.
+LONG_CHAPTER = """
+    const Node = { TEXT_NODE: 3 };
+    const { index } = chapter(Array.from({ length: 3000 }, (_, i) => ['one', ' two', ' three'][i % 3]));
+    index.forEach(({ node }) => { node.nodeType = 3; });
+    let visited = 0;
+    const createContentTextWalker = () => { let i = 0; return { nextNode() { visited++; return index[i++]?.node ?? null; } }; };
+    const numberOf = node => index.findIndex(entry => entry.node === node);
+    const element = { nodeType: 1 };
+    const select = (first, startOffset, last, endOffset, startContainer = index[first].node, endContainer = index[last].node) => ({
+        startContainer, startOffset, endContainer, endOffset,
+        intersectsNode: node => numberOf(node) >= first && numberOf(node) <= last, toString: () => 'selected',
+    });
+    const document = { getElementById: () => null, createRange: () => ({
+        setStart(...start) { this.start = start; }, setEnd(...end) { this.end = end; },
+    }) };"""
+
+
+@pytest.mark.parametrize("selection, expected", [
+    ("select(0, 0, 0, 3)", [0, 3]),
+    ("select(1, 1, 1, 4)", [4, 7]),
+    ("select(1, 1, 5, 2)", [4, 22]),
+    # Triple clicks end, and some selections start, at an element rather than in its text.
+    ("select(1, 1, 2, 0, undefined, element)", [4, 13]),
+    ("select(1, 0, 2, 3, element)", [3, 10]),
+    # Inline note text isn't part of the chapter's text.
+    ("select(1, 2, 2, 3, { nodeType: 3 })", [3, 10]),
+])
+def test_the_offsets_of_a_selection_are_found_in_one_walk_up_to_its_end(selection, expected):
+    result = run_js(f"(() => {{ const o = getRangeOffsets({selection}); return [o.start, o.end, visited]; }})()", LONG_CHAPTER)
+    assert result[:2] == expected
+    assert result[2] <= 7
+
+
+@pytest.mark.parametrize("start, end, expected", [(0, 3, [0, 0, 0, 3]), (4, 7, [1, 1, 1, 4]), (3, 10, [1, 0, 2, 3])])
+def test_a_range_is_rebuilt_from_offsets_without_walking_past_its_end(start, end, expected):
+    result = run_js(f"""(() => {{ const r = createRangeFromOffsets({{ start: {start}, end: {end} }});
+        return [numberOf(r.start[0]), r.start[1], numberOf(r.end[0]), r.end[1], visited]; }})()""", LONG_CHAPTER)
+    assert result == [*expected, expected[2] + 1]
+
+
+def test_creating_a_highlight_does_not_scan_the_whole_chapter():
+    steps = """Object.assign(globalThis, {
+            loadedHighlights: [], currentSelection: { text: 'two', range: select(1, 1, 1, 4) }, chapterHref: '',
+            renderBulkTagSuggestions() {}, showUndoToast() {},
+            applyHighlightToRange: range => { nodes = getTextNodesInRange(null, range).length; },
+        });
+        let nodes, body; const post = globalThis.fetch;
+        globalThis.fetch = (url, options) => { body = JSON.parse(options.body); return post('', { method: 'GET' }); };
+        createHighlightInstant({}); const before = visited;
+        await respond(0, true, false, { success: true, highlight: { id: 'made' } })"""
+    result = run_js(f"(async () => {{ {steps}; return [body.start_offset, body.end_offset, nodes, before, visited]; }})()", LONG_CHAPTER)
+    assert result[:3] == [4, 7, 1]
+    assert result[3] <= 3 and result[4] <= 6
+
+
 # From "world" to "tw" is selected; `change` happens in the page before the highlight is created.
 @pytest.mark.parametrize("change, expected", [
     ("", "live"),
@@ -870,17 +940,20 @@ def test_search_matches_are_only_refreshed_for_highlights_that_moved_them(highli
 ])
 def test_a_pending_highlight_is_marked_where_it_was_selected(change, expected):
     steps = f"""const {{ index }} = chapter(['one world', 'two']);
+        index.forEach(({{ node }}) => {{ node.nodeType = 3; }});
         const live = {{
             text: 'worldtw', startContainer: index[0].node, startOffset: 4, endContainer: index[1].node, endOffset: 2,
             intersectsNode: () => true, toString() {{ return this.text; }},
         }};
         const applied = [], at = ([node, offset]) => index.find(entry => entry.node === node).start + offset;
         Object.assign(globalThis, {{
+            Node: {{ TEXT_NODE: 3 }},
             document: {{ getElementById: () => null, createRange: () => ({{
                 setStart(...start) {{ this.start = at(start); }}, setEnd(...end) {{ this.end = at(end); }},
             }}) }},
-            buildTextIndex: () => index, loadedHighlights: [], currentSelection: {{ text: 'world tw', range: live }},
-            chapterHref: '', calculateOffset: () => 4, renderBulkTagSuggestions() {{}}, showUndoToast() {{}},
+            createContentTextWalker: () => {{ let i = 0; return {{ nextNode: () => index[i++]?.node ?? null }}; }},
+            loadedHighlights: [], currentSelection: {{ text: 'world tw', range: live }},
+            chapterHref: '', renderBulkTagSuggestions() {{}}, showUndoToast() {{}},
             applyHighlightToRange: range => applied.push(range === live ? 'live' : [range.start, range.end]),
         }});
         createHighlightInstant({{}}); {change};

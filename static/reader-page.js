@@ -487,6 +487,7 @@ function applyFontSettings() {
     content.style.fontFamily = fontFamilies[currentFontFamily];
     content.style.maxWidth = readerSettings.measure + 'ch';
     content.style.lineHeight = readerSettings.lineHeight;
+    sectionOffsetsStale = true; // lines can wrap differently without changing the chapter's height
 
     // Update the size display
     document.getElementById('fontSizeValue').textContent = currentFontSize;
@@ -1155,6 +1156,8 @@ function getTextNodesInRange(content, range) {
     while (node = walker.nextNode()) {
         if (range.intersectsNode(node)) {
             textNodes.push(node);
+        } else if (textNodes.length > 0) {
+            break; // past the range
         }
     }
 
@@ -1332,26 +1335,46 @@ function applyHighlightToRange(range, highlightId, noteText = '', tags = []) {
     return marksApplied;
 }
 
-// Text offsets a range covers, or null if it has no text.
+// Text offsets a range covers, or null if it has no text. Long chapters have tens of
+// thousands of text nodes, so this looks no further than the end of the range.
 function getRangeOffsets(range) {
-    const covered = buildTextIndex(document.getElementById('chapterContent'))
-        .filter(({ node }) => range.intersectsNode(node));
-    if (covered.length === 0) return null;
-    const first = covered[0];
-    const last = covered[covered.length - 1];
-    return {
-        start: first.start + (first.node === range.startContainer ? range.startOffset : 0),
-        end: last.start + (last.node === range.endContainer ? range.endOffset : last.node.length)
-    };
+    const { startContainer, startOffset, endContainer, endOffset } = range;
+    const walker = createContentTextWalker(document.getElementById('chapterContent'));
+    let start = null;
+    let offset = 0;
+    let node;
+    while (node = walker.nextNode()) {
+        if (start === null) {
+            if (range.intersectsNode(node)) {
+                start = offset + (node === startContainer ? startOffset : 0);
+            }
+        } else if (node !== endContainer && !range.intersectsNode(node)) {
+            break;
+        }
+        if (node === endContainer) return { start, end: offset + endOffset };
+        offset += node.length;
+    }
+    return start === null ? null : { start, end: offset };
 }
 
 function createRangeFromOffsets({ start, end }) {
-    const index = buildTextIndex(document.getElementById('chapterContent'));
-    const first = index[findTextEntry(index, start)];
-    const last = index[findTextEntry(index, end - 1)];
+    const walker = createContentTextWalker(document.getElementById('chapterContent'));
     const range = document.createRange();
-    range.setStart(first.node, start - first.start);
-    range.setEnd(last.node, end - last.start);
+    let isStarted = false;
+    let offset = 0;
+    let node;
+    while (node = walker.nextNode()) {
+        const nodeEnd = offset + node.length;
+        if (!isStarted && nodeEnd > start) {
+            range.setStart(node, start - offset);
+            isStarted = true;
+        }
+        if (nodeEnd >= end) {
+            range.setEnd(node, end - offset);
+            break;
+        }
+        offset = nodeEnd;
+    }
     return range;
 }
 
@@ -1363,7 +1386,7 @@ async function createHighlightInstant(selectionRect) {
     const rangeOffsets = getRangeOffsets(range);
 
     // Calculate the actual offset in the content
-    const startOffset = calculateOffset(range);
+    const startOffset = rangeOffsets?.start ?? 0;
 
     const highlightData = {
         text,
@@ -1476,27 +1499,6 @@ async function undoLastHighlight() {
     } catch (error) {
         console.error('Failed to undo highlight:', error);
     }
-}
-
-// Calculate offset of a range in the content
-function calculateOffset(range) {
-    const content = document.getElementById('chapterContent');
-    const walker = createContentTextWalker(content);
-
-    let offset = 0;
-    let node;
-    let found = false;
-
-    while (node = walker.nextNode()) {
-        if (node === range.startContainer) {
-            offset += range.startOffset;
-            found = true;
-            break;
-        }
-        offset += node.textContent.length;
-    }
-
-    return found ? offset : 0;
 }
 
 // Show popup menu for existing highlight
