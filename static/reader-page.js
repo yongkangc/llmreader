@@ -6,7 +6,8 @@ const pageLoaded = document.readyState === 'complete'
     : new Promise(resolve => window.addEventListener('load', resolve, { once: true }));
 
 // The latest spot the reader asked to see since the page opened (TOC entry, search
-// result, read-aloud), or null. Once set, work left over from opening may not scroll.
+// result, read-aloud, or by scrolling away from a pending link), or null. Once set,
+// work left over from opening may not scroll.
 let latestJump = null;
 let supersedeOpening;
 const openingSuperseded = new Promise(resolve => { supersedeOpening = resolve; });
@@ -960,20 +961,25 @@ function createContentTextWalker(content) {
     });
 }
 
+// Highlights made on this page, even if deleted since. The initial response may be
+// older than what happened to them here.
+const createdHighlightIds = new Set();
+
 // Load highlights for current chapter on page load
 async function loadHighlights() {
     try {
         const response = await fetch(`${READER.root}/api/books/${bookId}/highlights?chapter_index=${chapterIndex}`);
         const data = await response.json();
-        loadedHighlights = data.highlights
-            .filter(h => h.chapter_index === chapterIndex)
+        const savedHighlights = data.highlights
+            .filter(h => h.chapter_index === chapterIndex && !createdHighlightIds.has(h.id))
             .map(highlight => ({
                 ...highlight,
                 note: highlight.note || '',
                 tags: normalizeHighlightTags(highlight.tags || [])
             }));
 
-        applyHighlightsToDOM(loadedHighlights);
+        loadedHighlights = [...savedHighlights, ...loadedHighlights];
+        applyHighlightsToDOM(savedHighlights);
         refreshSearchMatches();
         renderBulkTagSuggestions();
     } catch (error) {
@@ -1296,9 +1302,14 @@ async function createHighlightInstant(selectionRect) {
             // Apply highlight to DOM
             try {
                 const range = currentSelection.range;
+                // The initial highlights response may have included and marked it already
+                const isMarked = Boolean(findHighlightById(result.highlight.id));
+                createdHighlightIds.add(result.highlight.id);
                 const createdHighlight = upsertLoadedHighlight(result.highlight);
 
-                applyHighlightToRange(range, createdHighlight.id, createdHighlight.note, createdHighlight.tags);
+                if (!isMarked) {
+                    applyHighlightToRange(range, createdHighlight.id, createdHighlight.note, createdHighlight.tags);
+                }
                 renderBulkTagSuggestions();
 
                 // Store for undo
@@ -1920,13 +1931,15 @@ function scrollReaderTo(top, behavior = 'smooth') {
 }
 
 function applyPinnedScroll() {
-    if (pinnedPercent === null || pinPaused) return;
+    if (pinnedPercent === null) return;
     const mainContainer = document.getElementById('main');
     const range = mainContainer.scrollHeight - mainContainer.clientHeight;
     if (range === pinnedLayout?.range) return; // would only cancel a scroll that is starting
-    mainContainer.scrollTo({ top: pinnedPercent * range, behavior: 'instant' });
+    if (!pinPaused) {
+        mainContainer.scrollTo({ top: pinnedPercent * range, behavior: 'instant' });
+        scrollRatio = pinnedPercent; // a resize may come before the scroll event
+    }
     pinnedLayout = { top: mainContainer.scrollTop, range };
-    scrollRatio = pinnedPercent; // a resize may come before the scroll event
     updateReadingProgress();
 }
 
@@ -1944,24 +1957,28 @@ function pinScrollUntilSettled(percent) {
     // make does, whether by touch, wheel, keyboard, TOC, search or read-aloud.
     const onScroll = () => {
         const range = mainContainer.scrollHeight - mainContainer.clientHeight;
-        if (!pinPaused && range !== pinnedLayout.range) applyPinnedScroll(); // the layout moved, not the reader
+        if (range !== pinnedLayout.range) applyPinnedScroll(); // the layout moved, not the reader
         else if (Math.abs(mainContainer.scrollTop - pinnedLayout.top) > 2) releasePinnedScroll();
     };
 
     pinnedPercent = percent;
     pinnedLayout = null;
+    pinPaused = Boolean(activeInlineEditor);
     applyPinnedScroll();
     observer.observe(mainContainer);
     observer.observe(document.getElementById('chapterContent'));
     mainContainer.addEventListener('scroll', onScroll, { passive: true });
     Promise.all([highlightsReady, pageLoaded]).then(() => {
+        if (pinPaused) pinnedLayout = null; // the page wasn't kept at the saved position
         if (pinPaused && activeInlineEditor) {
-            // Images may have pushed the note being edited out of view
+            // Images may have pushed the note being edited out of view. Bringing it back
+            // isn't the reader scrolling, so stay paused until they do.
             activeInlineEditor.scrollIntoView({ behavior: 'instant', block: 'nearest' });
-        } else {
-            pinPaused = false; // the note was closed without scrolling
             applyPinnedScroll();
+            return;
         }
+        pinPaused = false; // the note was closed without scrolling
+        applyPinnedScroll();
         releasePinnedScroll();
     });
 }
@@ -2024,23 +2041,31 @@ function findLinkJump({ search, highlight, anchor }) {
 
 // `linkJump` settles once the page has started scrolling to its target.
 async function restoreScrollPosition(linkJump) {
+    // The reader scrolling away first supersedes it. Not if there is an anchor, which the
+    // browser scrolls to by itself, nor while editing a note, which can nudge the page.
+    const mainContainer = document.getElementById('main');
+    const onScroll = () => {
+        if (!latestJump && !activeInlineEditor) startReaderJump('scroll');
+    };
+    const hasAnchor = /^#(?!highlight-)/.test(window.location.hash);
+    if (linkJump && !hasAnchor) mainContainer.addEventListener('scroll', onScroll, { passive: true });
+
+    let progress = null;
     if (linkJump) {
-        await pageLoaded;
         // Neither a stalled request nor a bad link may block saving for good
         const jumpFailed = err => console.error('Failed to open the linked position:', err);
-        await Promise.race([
-            linkJump.catch(jumpFailed), openingSuperseded, new Promise(resolve => setTimeout(resolve, 5000))
-        ]);
+        const timeout = pageLoaded.then(() => new Promise(resolve => setTimeout(resolve, 5000)));
+        await Promise.race([linkJump.catch(jumpFailed), openingSuperseded, timeout]);
     } else {
-        const progress = await Promise.race([loadSavedProgress(), openingSuperseded]);
-        // Only restore if we're on the same chapter that was saved, and the reader
-        // hasn't gone elsewhere or started editing a note in the meantime
-        if (!latestJump && !activeInlineEditor &&
-            progress.chapter_index === chapterIndex && progress.scroll_percent > 0.01) {
-            pinScrollUntilSettled(progress.scroll_percent);
-        }
-        await pageLoaded;
+        progress = await Promise.race([loadSavedProgress(), openingSuperseded]);
     }
+    mainContainer.removeEventListener('scroll', onScroll);
+
+    // Only restore if we're on the same chapter that was saved
+    if (progress && !latestJump && progress.chapter_index === chapterIndex && progress.scroll_percent > 0.01) {
+        pinScrollUntilSettled(progress.scroll_percent);
+    }
+    await pageLoaded;
     if (linkJump || latestJump) {
         await anchorJump; // repeats an anchor jump made before the images were in
         await scrollSettled();

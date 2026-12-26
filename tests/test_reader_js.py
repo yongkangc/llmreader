@@ -16,7 +16,9 @@ FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "fin
              "clearInChapterHighlights", "markCurrentMatch", "refreshSearchMatches",
              "scrollReaderTo", "pausePinnedScroll", "openInlineEditor", "handleReadingKeys",
              "lowercaseWithOffsets", "releasePinToReach", "scrollToCurrentMatch",
-             "startReaderJump", "jumpToAnchor", "scrollToAnchor", "performSearch"]
+             "startReaderJump", "jumpToAnchor", "scrollToAnchor", "performSearch",
+             "loadHighlights", "createHighlightInstant", "upsertLoadedHighlight", "findHighlightById",
+             "removeHighlightLocally", "normalizeHighlightTags"]
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
 
@@ -213,7 +215,7 @@ const main = {
         if (behavior !== 'smooth') this.scrollTop = target;
     },
     addEventListener(type, f) { (listeners[type] ??= []).push(f); },
-    removeEventListener(type, f) { listeners[type] = listeners[type].filter(g => g !== f); },
+    removeEventListener(type, f) { listeners[type] = (listeners[type] ?? []).filter(g => g !== f); },
 };
 const emit = type => (listeners[type] ?? []).slice().forEach(f => f());
 const animate = () => {
@@ -442,7 +444,7 @@ NOTE = """
     const parts = { addEventListener() {}, focus() {} };
     const note = {
         classList: { add() {}, remove() {} }, querySelector: () => parts,
-        scrollIntoView() { main.scrollTo({ top: 640 }); emit('scroll'); },
+        scrollIntoView() { main.scrollTo({ top: 640 }); }, // the scroll event comes later
     }"""
 
 
@@ -451,9 +453,10 @@ def test_editing_a_note_stops_the_held_position_from_moving_the_page():
     assert open_chapter(steps, "main.scrollTop") == 200
     # An on-screen keyboard resizes the window.
     assert open_chapter(steps + "; keepPositionOnResize(); nextFrame(); nextFrame()", "main.scrollTop") == 200
-    # Once loaded, the note is brought back into view and that is the position saved.
-    assert open_chapter(steps + "; await load(); saveProgress(true)", "[main.scrollTop, pinnedPercent, sent]") \
-        == [640, None, [["beacon", 0.128]]]
+    # Once loaded, the note is brought back into view. The reader hasn't scrolled yet.
+    steps += "; await load(); emit('scroll'); saveProgress(true)"
+    assert open_chapter(steps, "[main.scrollTop, sent]") == [640, [["beacon", 0.2]]]
+    assert open_chapter(steps + "; scrollBy(860); saveProgress(true)", "sent") == [["beacon", 0.2], ["beacon", 0.3]]
 
 
 def test_closing_a_note_without_scrolling_returns_to_the_saved_position():
@@ -671,9 +674,64 @@ def test_picking_a_section_that_does_not_exist_keeps_the_restore():
 
 
 def test_a_note_being_edited_is_not_moved_by_a_late_position():
-    steps = """navigationType = 'reload'; restoreScrollPosition(null); await load(); activeInlineEditor = {};
-        await respond(0, true, false, { chapter_index: 0, scroll_percent: 0.2 })"""
-    assert open_chapter(steps, "main.scrollTop") == 0
+    steps = f"""{NOTE}; note.scrollIntoView = () => {{}}; navigationType = 'reload'; restoreScrollPosition(null);
+        await load(); openInlineEditor(note, 'h'); saveProgress(true);
+        await respond(0, true, false, {{ chapter_index: 0, scroll_percent: 0.7 }}); saveProgress(true)"""
+    assert open_chapter(steps, "[main.scrollTop, sent]") == [0, [["read"], ["beacon", 0.7]]]
+    # Typing makes the note taller, and closing it doesn't scroll either.
+    steps += "; growTo(1200); activeInlineEditor = null; growTo(1100); lastSavedProgress = null; saveProgress(true)"
+    assert open_chapter(steps, "[main.scrollTop, sent.at(-1)]") == [0, ["beacon", 0.7]]
+    assert open_chapter(steps + "; scrollBy(100); saveProgress(true)", "sent.at(-1)") == ["beacon", 0.1]
+
+
+@pytest.mark.parametrize("link", ["hash = '#highlight-x'", "search = '?search=word'"])
+@pytest.mark.parametrize("early", [True, False])
+def test_scrolling_away_from_a_stalled_link_allows_saving(link, early):
+    scroll, load = "scrollBy(300)", "await load()"
+    steps = "; ".join([scroll, load] if early else [load, scroll])
+    steps = f"""window.location.{link}; restoreScrollPosition(linkJump); saveProgress(true); {steps};
+        await settled(); emit('scrollend'); await settled(); saveProgress(true)"""
+    # The late jump checks latestJump before it scrolls.
+    assert open_chapter(steps, "[sent, latestJump?.kind]") == [[["beacon", 0.3]], "scroll"]
+
+
+def test_a_link_with_an_anchor_ignores_the_browsers_own_scrolling():
+    steps = """window.location.search = '?search=word'; window.location.hash = '#section';
+        restoreScrollPosition(linkJump); scrollBy(300); await load(); saveProgress(true)"""
+    assert open_chapter(steps, "[sent, latestJump]") == [[], None]
+
+
+# The first highlights request is still pending when the reader creates highlight "new".
+HIGHLIGHTING = """
+let loadedHighlights = [], currentHighlightId = null, lastHighlightId = null;
+let currentSelection = { text: 'word', range: {} };
+const createdHighlightIds = new Set(), selectedHighlightIds = new Set(), chapterHref = '', marks = [];
+const highlight = (id, note = '') => ({ id, note, chapter_index: 0, tags: [] });
+const applyHighlightsToDOM = highlights => marks.push(...highlights.map(h => h.id));
+const applyHighlightToRange = (range, id) => marks.push(id);
+const unwrapHighlightMarks = id => marks.splice(marks.indexOf(id), 1);
+const calculateOffset = () => 0;
+const removeInlineNote = () => {}, updateBulkHighlightToolbar = () => {}, renderBulkTagSuggestions = () => {};
+const crossChapterResults = null, showUndoToast = () => {};
+const window = { getSelection: () => ({ removeAllRanges() {} }) };
+const document = { getElementById: () => ({ classList: { add() {}, remove() {} }, style: {} }) };
+const listed = (...highlights) => respond(0, true, false, { highlights });
+const created = () => respond(1, true, false, { success: true, highlight: highlight('new') });
+"""
+
+
+@pytest.mark.parametrize("steps, expected", [
+    ("await created(); await listed(highlight('old'))", [["old", ""], ["new", ""]]),
+    ("await created(); await listed(highlight('old'), highlight('new'))", [["old", ""], ["new", ""]]),
+    ("await listed(highlight('old'), highlight('new')); await created()", [["old", ""], ["new", ""]]),
+    ("await created(); upsertLoadedHighlight(highlight('new', 'mine')); await listed(highlight('new'))", [["new", "mine"]]),
+    ("await created(); removeHighlightLocally('new'); await listed(highlight('old'), highlight('new'))", [["old", ""]]),
+])
+def test_late_highlights_response_keeps_what_the_reader_did(steps, expected):
+    steps = f"loadHighlights(); createHighlightInstant({{}}); {steps}"
+    result = run_js(f"(async () => {{ {steps}; return [loadedHighlights.map(h => [h.id, h.note]), marks.sort()]; }})()",
+                    HIGHLIGHTING)
+    assert result == [expected, sorted(name for name, _ in expected)]
 
 
 @pytest.mark.parametrize("jump, expected", [("", ["scrolled"]), ("startReaderJump('anchor')", [])])
