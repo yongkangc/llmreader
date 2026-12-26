@@ -112,6 +112,68 @@ def test_highlight_cache_sees_external_writes_and_returns_copies(library):
     assert server.load_highlights() == {"b": {"highlights": []}}
 
 
+def test_saved_highlights_are_served_without_reparsing(library, monkeypatch):
+    server.save_highlights({"a": {"highlights": [{"id": "1", "chapter_index": 0}]}})
+    monkeypatch.setattr(server.json, "load", lambda _: pytest.fail("re-read our own write"))
+    assert server.load_highlights()["a"]["highlights"][0]["id"] == "1"
+    assert server.read_book_highlights("a")[0]["id"] == "1"
+
+
+def test_failed_highlight_save_keeps_serving_what_is_on_disk(library, monkeypatch):
+    before = {"a": {"highlights": [{"id": "1"}]}}
+    server.save_highlights(before)
+
+    def fail(*_):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server.os, "replace", fail)
+        with pytest.raises(server.HTTPException):
+            server.save_highlights({})
+    assert server.load_highlights() == before
+
+
+def test_book_highlights_can_be_limited_to_a_chapter(library):
+    client, _ = library
+    server.save_highlights({"b": {"highlights": [
+        {"id": "1", "chapter_index": 0}, {"id": "2", "chapter_index": 1, "tags": [" X "]}, {"id": "3"},
+    ]}})
+
+    def ids(query=""):
+        response = client.get(f"/api/books/b/highlights{query}")
+        return [h["id"] for h in response.json()["highlights"]]
+
+    assert ids() == ["1", "2", "3"]
+    assert ids("?chapter_index=1") == ["2"]
+    assert ids("?chapter_index=9") == []
+    only = client.get("/api/books/b/highlights?chapter_index=1").json()["highlights"][0]
+    assert (only["note"], only["tags"]) == ("", ["x"])
+
+    client.put("/api/highlights/2", json={"note": "edited"})
+    assert client.get("/api/books/b/highlights?chapter_index=1").json()["highlights"][0]["note"] == "edited"
+
+
+def test_reader_page_embeds_saved_position(library):
+    client, tmp = library
+    make_book(tmp / "p_data", ["one", "two"])
+    fresh = client.get("/read/p_data/1")
+    assert 'savedProgress: {"chapter_index": 0, "scroll_percent": 0}' in fresh.text
+
+    client.put("/api/books/p_data/progress", json={"chapter_index": 1, "scroll_percent": 0.53, "total_chapters": 2})
+    page = client.get("/read/p_data/1")
+    assert 'savedProgress: {"chapter_index": 1, "scroll_percent": 0.53}' in page.text
+    assert "no-cache" in page.headers["cache-control"]
+
+
+def test_only_currently_versioned_static_files_are_immutable(library):
+    client, _ = library
+    version = server.templates.env.globals["asset_version"]
+    current = client.get(f"/static/theme.css?v={version}")
+    assert "immutable" in current.headers["cache-control"]
+    for query in ["", "?v=stale", "?v="]:
+        assert "immutable" not in client.get(f"/static/theme.css{query}").headers.get("cache-control", "")
+
+
 def test_sized_images_are_lazy_loaded_unsized_are_not():
     html = '<img src="a" width="1" height="2"><img src="b"><img loading="eager" width="1" height="1" src="c">'
     out = server.lazy_load_sized_images(html)

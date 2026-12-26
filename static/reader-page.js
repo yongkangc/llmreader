@@ -1,6 +1,10 @@
 /* Reader page behaviour. Page-specific values come from window.READER (see reader.html). */
 const READER = window.READER;
 
+const pageLoaded = document.readyState === 'complete'
+    ? Promise.resolve()
+    : new Promise(resolve => window.addEventListener('load', resolve, { once: true }));
+
 // Highlight state
 let currentSelection = null;
 let currentHighlightId = null;
@@ -153,6 +157,21 @@ function updateActiveTOCItem() {
     activateTOCLink(exactLink || firstChapterLink);
 }
 
+// Last section starting at or above `position`; sections are sorted by top.
+// Sections sharing a top resolve to the first of them.
+function findActiveSection(sections, position) {
+    let low = 0;
+    let high = sections.length;
+    while (low < high) {
+        const mid = (low + high) >> 1;
+        if (sections[mid].top <= position) low = mid + 1;
+        else high = mid;
+    }
+    let index = low - 1;
+    while (index > 0 && sections[index - 1].top === sections[index].top) index--;
+    return sections[index] || null;
+}
+
 // Scroll-spy: keep the TOC in sync with the section being read when one file
 // holds several TOC entries (e.g. a whole book in a single chapter).
 (function setupTocScrollSpy() {
@@ -160,14 +179,23 @@ function updateActiveTOCItem() {
     if (!main) return;
 
     let sections = null;
+    let offsetsStale = true;
     function collectSections() {
         sections = [];
         document.querySelectorAll('.toc-link[data-href]').forEach(link => {
             const [file, anchor] = tocLinkHref(link).split('#');
             if (!anchor || file !== READER.chapterHref) return;
             const el = document.getElementById(anchor);
-            if (el && main.contains(el)) sections.push({ link, el });
+            if (el && main.contains(el)) sections.push({ link, el, top: 0 });
         });
+    }
+
+    // Offsets within the scrolled content, so scrolling itself measures nothing.
+    function measureSections() {
+        const origin = main.getBoundingClientRect().top - main.scrollTop;
+        for (const section of sections) section.top = section.el.getBoundingClientRect().top - origin;
+        sections.sort((a, b) => a.top - b.top); // stable: TOC order breaks ties
+        offsetsStale = false;
     }
 
     let ticking = false;
@@ -176,17 +204,9 @@ function updateActiveTOCItem() {
         ticking = false;
         if (sections === null) collectSections();
         if (sections.length < 2) return;
+        if (offsetsStale) measureSections();
 
-        const threshold = main.getBoundingClientRect().top + main.clientHeight * 0.25;
-        let active = null;
-        let activeTop = -Infinity;
-        for (const section of sections) {
-            const top = section.el.getBoundingClientRect().top;
-            if (top <= threshold && top > activeTop) {
-                active = section.link;
-                activeTop = top;
-            }
-        }
+        const active = findActiveSection(sections, main.scrollTop + main.clientHeight * 0.25)?.link;
         if (!active) return;
         if (active !== currentLink) {
             currentLink = active;
@@ -194,6 +214,11 @@ function updateActiveTOCItem() {
             revealLinkIfHidden(active);
         }
     }
+
+    // Typography, images, notes and window size all move anchors by resizing the chapter.
+    const resizeObserver = new ResizeObserver(() => { offsetsStale = true; });
+    resizeObserver.observe(main);
+    resizeObserver.observe(document.getElementById('chapterContent'));
 
     function revealLinkIfHidden(link) {
         const sidebar = document.getElementById('sidebar');
@@ -213,11 +238,13 @@ function updateActiveTOCItem() {
     }, { passive: true });
 })();
 
-// Mark the current TOC entry right away; anchors are re-resolved after load.
+// Mark the current TOC entry right away.
 updateActiveTOCItem();
 
-// Call scrollToAnchor when the page loads
+// Call scrollToAnchor when the page loads. Without an anchor the scroll-spy may
+// already be tracking the restored position, so leave the TOC to it.
 window.addEventListener('load', () => {
+    if (!window.location.hash) return;
     scrollToAnchor();
     updateActiveTOCItem();
 });
@@ -928,7 +955,7 @@ function createContentTextWalker(content) {
 // Load highlights for current chapter on page load
 async function loadHighlights() {
     try {
-        const response = await fetch(`${READER.root}/api/books/${bookId}/highlights`);
+        const response = await fetch(`${READER.root}/api/books/${bookId}/highlights?chapter_index=${chapterIndex}`);
         const data = await response.json();
         loadedHighlights = data.highlights
             .filter(h => h.chapter_index === chapterIndex)
@@ -938,15 +965,8 @@ async function loadHighlights() {
                 tags: normalizeHighlightTags(highlight.tags || [])
             }));
 
-        // Apply highlights to content
-        loadedHighlights.forEach(highlight => {
-            applyHighlightToDOM(highlight);
-        });
-
+        applyHighlightsToDOM(loadedHighlights);
         renderBulkTagSuggestions();
-
-        // After highlights are applied, check if we need to scroll to a specific highlight
-        scrollToHighlightFromHash();
     } catch (error) {
         console.error('Failed to load highlights:', error);
     }
@@ -1069,102 +1089,94 @@ function getTextNodesInRange(content, range) {
     return textNodes;
 }
 
-function createRangeFromOffsets(content, startOffset, endOffset) {
-    if (!Number.isFinite(startOffset) || !Number.isFinite(endOffset) || endOffset <= startOffset) {
-        return null;
-    }
-
+// Index the chapter's text nodes with their offsets, in document order.
+function buildTextIndex(content) {
     const walker = createContentTextWalker(content);
+    const index = [];
+    let start = 0;
     let node;
-    let accumulatedOffset = 0;
-    let startNode = null;
-    let startNodeOffset = 0;
-    let endNode = null;
-    let endNodeOffset = 0;
-
     while (node = walker.nextNode()) {
-        const nodeLength = node.textContent.length;
-        const nodeStart = accumulatedOffset;
-        const nodeEnd = accumulatedOffset + nodeLength;
-
-        if (!startNode && startOffset < nodeEnd) {
-            startNode = node;
-            startNodeOffset = Math.max(0, startOffset - nodeStart);
-        }
-
-        if (!endNode && endOffset <= nodeEnd) {
-            endNode = node;
-            endNodeOffset = Math.max(0, endOffset - nodeStart);
-            break;
-        }
-
-        accumulatedOffset = nodeEnd;
+        index.push({ node, start });
+        start += node.length;
     }
-
-    if (!startNode || !endNode) {
-        return null;
-    }
-
-    const range = document.createRange();
-    range.setStart(startNode, Math.min(startNodeOffset, startNode.length));
-    range.setEnd(endNode, Math.min(endNodeOffset, endNode.length));
-
-    if (range.collapsed) {
-        return null;
-    }
-
-    return range;
+    return index;
 }
 
-// Apply a highlight to the DOM by wrapping text in <mark>
-function applyHighlightToDOM(highlight) {
-    const content = document.getElementById('chapterContent');
-    const highlightText = highlight.text || '';
-    const noteText = highlight.note || '';
-    const highlightTags = normalizeHighlightTags(highlight.tags || []);
+// Position of the first entry ending after `offset` (index.length if there is none).
+function findTextEntry(index, offset) {
+    let low = 0;
+    let high = index.length;
+    while (low < high) {
+        const mid = (low + high) >> 1;
+        if (index[mid].start + index[mid].node.length > offset) high = mid;
+        else low = mid + 1;
+    }
+    return low;
+}
 
-    let marksApplied = 0;
+// Wrap the text between two offsets, one mark per text node, keeping the index
+// in step with the split nodes. Returns the marks in document order.
+function wrapIndexedText(index, startOffset, endOffset, createMark) {
+    const marks = [];
+    for (let i = findTextEntry(index, startOffset); i < index.length && index[i].start < endOffset; i++) {
+        let { node, start } = index[i];
+        if (startOffset > start) {
+            node = node.splitText(startOffset - start);
+            start = startOffset;
+            index.splice(++i, 0, { node, start });
+        }
+        if (endOffset < start + node.length) {
+            index.splice(i + 1, 0, { node: node.splitText(endOffset - start), start: endOffset });
+        }
+        const mark = createMark();
+        node.parentNode.insertBefore(mark, node);
+        mark.appendChild(node);
+        marks.push(mark);
+    }
+    return marks;
+}
+
+// Text range of a saved highlight: its offsets, or the first text node containing
+// its text when it has no usable offsets (legacy records).
+function resolveHighlightOffsets(index, highlight) {
+    const text = highlight.text || '';
+    const last = index[index.length - 1];
+    const contentLength = last ? last.start + last.node.length : 0;
 
     if (Number.isFinite(highlight.start_offset)) {
-        const startOffset = highlight.start_offset;
-        const endOffset = Number.isFinite(highlight.end_offset) && highlight.end_offset > startOffset
+        const start = Math.max(0, highlight.start_offset);
+        const end = Number.isFinite(highlight.end_offset) && highlight.end_offset > highlight.start_offset
             ? highlight.end_offset
-            : startOffset + highlightText.length;
-
-        const range = createRangeFromOffsets(content, startOffset, endOffset);
-        if (range) {
-            marksApplied = applyHighlightToRange(range, highlight.id, noteText, highlightTags);
-        }
+            : highlight.start_offset + text.length;
+        if (end > start && end <= contentLength) return { start, end };
     }
 
-    // Fallback: if offset-based matching failed, try simple single-node text search
-    if (marksApplied === 0 && highlightText) {
-        const walker = createContentTextWalker(content);
-        let node;
-        while (node = walker.nextNode()) {
-            const localIndex = node.textContent.indexOf(highlightText);
-            if (localIndex === -1) {
-                continue;
-            }
-
-            const range = document.createRange();
-            range.setStart(node, localIndex);
-            range.setEnd(node, localIndex + highlightText.length);
-            marksApplied = applyHighlightToRange(range, highlight.id, noteText, highlightTags);
-            if (marksApplied > 0) {
-                break;
-            }
+    if (text) {
+        for (const { node, start } of index) {
+            const localIndex = node.data.indexOf(text);
+            if (localIndex !== -1) return { start: start + localIndex, end: start + localIndex + text.length };
         }
     }
+    return null;
+}
 
-    if (marksApplied > 0 && noteText.trim()) {
-        const mark = document.querySelector(`mark[data-highlight-id="${highlight.id}"]`);
-        if (mark) {
-            createInlineNote(mark, highlight.id, noteText);
-        }
+// Restore saved highlights with a single walk of the chapter. They are applied in
+// order, so of two overlapping highlights the later one is innermost (clickable).
+function applyHighlightsToDOM(highlights) {
+    if (highlights.length === 0) return;
+    const index = buildTextIndex(document.getElementById('chapterContent'));
+
+    for (const highlight of highlights) {
+        const offsets = resolveHighlightOffsets(index, highlight);
+        if (!offsets) continue;
+
+        const marks = wrapIndexedText(index, offsets.start, offsets.end, () => {
+            const mark = createHighlightMarkElement(highlight.id, highlight.note, highlight.tags);
+            addHighlightMarkListeners(mark, highlight.id);
+            return mark;
+        });
+        if (marks.length > 0) createInlineNote(marks[0], highlight.id, highlight.note);
     }
-
-    return marksApplied > 0;
 }
 
 // Text selection detection - Instant highlight on selection
@@ -1802,8 +1814,10 @@ function handleOutsideInteraction(e) {
 document.addEventListener('click', handleOutsideInteraction);
 document.addEventListener('touchend', handleOutsideInteraction);
 
-// Load highlights when page is ready
-window.addEventListener('load', loadHighlights);
+// The chapter is already parsed here, so don't wait for images to show highlights.
+const highlightsReady = loadHighlights();
+// Jumping to one does wait: images above it would shift the target.
+Promise.all([highlightsReady, pageLoaded]).then(scrollToHighlightFromHash);
 
 // ===== READING PROGRESS TRACKING =====
 const totalChapters = READER.totalChapters;
@@ -1829,15 +1843,19 @@ function overallPercentFor(chapterPercent) {
 }
 
 let progressFrame = null;
+let shownProgress = null;
 function updateReadingProgress() {
     const chapterPercent = getScrollPercent();
     const overallPercent = overallPercentFor(chapterPercent);
+    document.getElementById('readingProgressFill').style.transform = `scaleX(${overallPercent / 100})`;
+
     const roundedOverall = Math.round(overallPercent);
-    const roundedChapter = Math.round(chapterPercent * 100);
+    const progressText = `Section ${chapterIndex + 1} of ${totalChapters}, ${Math.round(chapterPercent * 100)}% through this section, ${roundedOverall}% through the book`;
+    if (progressText === shownProgress) return;
+    shownProgress = progressText;
     const progress = document.getElementById('readingProgress');
     progress.setAttribute('aria-valuenow', String(roundedOverall));
-    progress.setAttribute('aria-valuetext', `Section ${chapterIndex + 1} of ${totalChapters}, ${roundedChapter}% through this section, ${roundedOverall}% through the book`);
-    document.getElementById('readingProgressFill').style.width = `${overallPercent}%`;
+    progress.setAttribute('aria-valuetext', progressText);
     document.getElementById('readingProgressStatus').textContent = `Section ${chapterIndex + 1} of ${totalChapters} · ${roundedOverall}%`;
 }
 
@@ -1851,6 +1869,50 @@ function requestProgressUpdate() {
 
 // Restore scroll position when returning to a chapter
 let scrollRestored = false;
+// Saved position to hold while images and notes are still changing the chapter's
+// height; null once the reader takes over or the layout is final.
+let pinnedPercent = null;
+
+function applyPinnedScroll() {
+    if (pinnedPercent === null) return;
+    const mainContainer = document.getElementById('main');
+    mainContainer.scrollTo({
+        top: pinnedPercent * (mainContainer.scrollHeight - mainContainer.clientHeight),
+        behavior: 'instant'
+    });
+    updateReadingProgress();
+}
+
+function pinScrollUntilSettled(percent) {
+    const releaseEvents = ['wheel', 'pointerdown', 'keydown', 'hashchange'];
+    const observer = new ResizeObserver(applyPinnedScroll);
+    const release = () => {
+        pinnedPercent = null;
+        observer.disconnect();
+        releaseEvents.forEach(type => window.removeEventListener(type, release, true));
+    };
+
+    pinnedPercent = percent;
+    applyPinnedScroll();
+    observer.observe(document.getElementById('main'));
+    observer.observe(document.getElementById('chapterContent'));
+    releaseEvents.forEach(type => window.addEventListener(type, release, { capture: true, passive: true }));
+    Promise.all([highlightsReady, pageLoaded]).then(() => {
+        applyPinnedScroll();
+        release();
+    });
+}
+
+// The position rendered into the page is current for a fresh navigation. Back/forward
+// and restored tabs may reuse old HTML, so those ask the server.
+async function loadSavedProgress() {
+    const navigation = performance.getEntriesByType('navigation')[0];
+    const isFresh = navigation && ['navigate', 'reload'].includes(navigation.type) && !document.wasDiscarded;
+    if (isFresh && READER.savedProgress) return READER.savedProgress;
+    const response = await fetch(`${READER.root}/api/books/${bookId}/progress`);
+    return response.json();
+}
+
 async function restoreScrollPosition() {
     // Don't restore if the URL targets a specific spot: a TOC/highlight anchor or a search hit
     if (window.location.hash || new URLSearchParams(window.location.search).has('search')) {
@@ -1859,68 +1921,69 @@ async function restoreScrollPosition() {
     }
 
     try {
-        const response = await fetch(`${READER.root}/api/books/${bookId}/progress`);
-        const progress = await response.json();
-
-        // Only restore if we're on the same chapter that was saved
-        if (progress.chapter_index === chapterIndex && progress.scroll_percent > 0.01) {
-            const mainContainer = document.getElementById('main');
-            const scrollableHeight = mainContainer.scrollHeight - mainContainer.clientHeight;
-            const targetScroll = progress.scroll_percent * scrollableHeight;
-
-            // Small delay to ensure content is fully rendered
-            setTimeout(() => {
-                mainContainer.scrollTo({
-                    top: targetScroll,
-                    behavior: 'instant'
-                });
-                scrollRestored = true;
-                updateReadingProgress();
-            }, 100);
-        } else {
-            scrollRestored = true;
+        const progress = await loadSavedProgress();
+        // Only restore if we're on the same chapter that was saved, and the reader
+        // hasn't already started scrolling while a slow request was in flight.
+        const hasScrolled = document.getElementById('main').scrollTop > 0;
+        if (progress.chapter_index === chapterIndex && progress.scroll_percent > 0.01 && !hasScrolled) {
+            pinScrollUntilSettled(progress.scroll_percent);
         }
     } catch (err) {
         console.error('Failed to restore scroll position:', err);
-        scrollRestored = true;
     }
+    scrollRestored = true;
 }
 
-// Restore scroll position on page load
-window.addEventListener('load', restoreScrollPosition);
+const positionRestored = restoreScrollPosition();
 
 function progressPayload() {
     return JSON.stringify({
         chapter_index: chapterIndex,
-        scroll_percent: getScrollPercent(),
+        scroll_percent: pinnedPercent ?? getScrollPercent(),
         total_chapters: totalChapters
     });
 }
 
-// Skip saves that would send the same position again (load + restore + the
-// 2s fallback, or pagehide + visibilitychange, otherwise post duplicates).
-let lastSavedProgress = null;
+// Skip saves that would send the same position again (load + restore, or
+// pagehide + visibilitychange, otherwise post duplicates).
+let lastSavedProgress = null; // accepted by the server or handed to a beacon
+let inFlightSave = null;
 
 function saveProgress(finalSave = false) {
     if (!scrollRestored) return;
     const url = `${READER.root}/api/books/${bookId}/progress`;
     const body = progressPayload();
     if (body === lastSavedProgress) return;
-    lastSavedProgress = body;
+    // A request still in flight may be cancelled with the page, so a final save
+    // doesn't count on it.
+    if (!finalSave && body === inFlightSave?.body) return;
     if (finalSave && navigator.sendBeacon) {
         const sent = navigator.sendBeacon(url, new Blob([body], { type: 'application/json' }));
-        if (sent) return;
+        if (sent) {
+            lastSavedProgress = body;
+            inFlightSave = null;
+            return;
+        }
     }
 
+    const save = { body };
+    inFlightSave = save;
+    lastSavedProgress = null;
+    // Only the newest save says what the server holds; a failed one can be retried.
+    const settle = saved => {
+        if (inFlightSave !== save) return;
+        inFlightSave = null;
+        if (saved) lastSavedProgress = body;
+    };
     fetch(url, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body,
         keepalive: finalSave
     }).then(response => {
-        if (!response.ok) lastSavedProgress = null;
+        settle(response.ok && !response.redirected); // an expired session redirects to login
     }).catch(err => {
-        lastSavedProgress = null;
+        settle(false);
         if (!finalSave || !navigator.sendBeacon || !navigator.sendBeacon(url, new Blob([body], { type: 'application/json' }))) {
             console.error('Failed to save progress:', err);
         }
@@ -1933,7 +1996,7 @@ document.getElementById('main').addEventListener('scroll', () => {
     requestProgressUpdate();
     if (progressTimeout) clearTimeout(progressTimeout);
     progressTimeout = setTimeout(saveProgress, 1000);
-});
+}, { passive: true });
 
 // Persist during lifecycle transitions where beforeunload is unreliable.
 window.addEventListener('pagehide', () => saveProgress(true));
@@ -1942,21 +2005,8 @@ document.addEventListener('visibilitychange', () => {
 });
 updateReadingProgress();
 
-// Save progress on chapter load (after scroll restoration completes)
-window.addEventListener('load', () => {
-    // Wait for scroll restoration before saving, to avoid overwriting with 0%
-    const waitForRestore = setInterval(() => {
-        if (scrollRestored) {
-            clearInterval(waitForRestore);
-            setTimeout(saveProgress, 200);
-        }
-    }, 50);
-    // Fallback: save after 2 seconds regardless
-    setTimeout(() => {
-        clearInterval(waitForRestore);
-        saveProgress();
-    }, 2000);
-});
+// Record the opened chapter once its position is restored, so it is never saved as 0%.
+Promise.all([positionRestored, pageLoaded]).then(() => setTimeout(saveProgress, 200));
 
 // ===== CHAPTER SEARCH (CSS Highlight API + cross-chapter) =====
 const useHighlightAPI = typeof CSS !== 'undefined' && CSS.highlights;

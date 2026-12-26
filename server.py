@@ -18,7 +18,7 @@ from functools import lru_cache
 from typing import Optional, Dict, List, Any
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote
 
 from fastapi import FastAPI, Request, HTTPException, UploadFile, File, Form
 from fastapi.responses import HTMLResponse, FileResponse, Response, RedirectResponse
@@ -222,8 +222,20 @@ async def lifespan(_: FastAPI):
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 templates = Jinja2Templates(directory="templates")
 
+
+class VersionedStaticFiles(StaticFiles):
+    """Static files, cached forever when requested by their current fingerprint."""
+
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        version = parse_qs(scope.get("query_string", b"").decode("latin-1")).get("v")
+        if version == [templates.env.globals["asset_version"]] and response.status_code in (200, 206, 304):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+
 # Mount static files directory
-app.mount("/static", StaticFiles(directory="static"), name="static")
+app.mount("/static", VersionedStaticFiles(directory="static"), name="static")
 
 
 
@@ -358,8 +370,8 @@ def _sanitize_filename(filename: str, fallback_ext: str) -> str:
 
 # Parsed highlights keyed by the file's (mtime_ns, size). Callers mutate what
 # they load, so each call gets a private copy (pickle round-trip is ~2x faster
-# than re-parsing the JSON).
-_HIGHLIGHTS_CACHE: Dict[str, Any] = {"key": None, "blob": None}
+# than re-parsing the JSON). "snapshot" is a shared copy for read-only callers.
+_HIGHLIGHTS_CACHE: Dict[str, Any] = {"key": None, "blob": None, "snapshot": None}
 
 
 def _file_key(path: str):
@@ -367,21 +379,42 @@ def _file_key(path: str):
     return (path, stat.st_mtime_ns, stat.st_size)
 
 
+def _refresh_highlights_cache() -> None:
+    """Re-read the highlights file if it changed since it was cached."""
+    key = _file_key(HIGHLIGHTS_FILE)
+    if _HIGHLIGHTS_CACHE["key"] != key:
+        with open(HIGHLIGHTS_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        blob = pickle.dumps(data, protocol=pickle.HIGHEST_PROTOCOL)
+        _HIGHLIGHTS_CACHE.update(key=key, blob=blob, snapshot=data)
+
+
 def load_highlights() -> Dict[str, Any]:
-    """Load highlights from JSON file."""
+    """Load a private, mutable copy of all highlights."""
     if not os.path.exists(HIGHLIGHTS_FILE):
         return {}
 
     try:
-        key = _file_key(HIGHLIGHTS_FILE)
-        if _HIGHLIGHTS_CACHE["key"] != key:
-            with open(HIGHLIGHTS_FILE, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            _HIGHLIGHTS_CACHE.update(key=key, blob=pickle.dumps(data, protocol=pickle.HIGHEST_PROTOCOL))
+        _refresh_highlights_cache()
         return pickle.loads(_HIGHLIGHTS_CACHE["blob"])
     except Exception as e:
         print(f"Error loading highlights: {e}")
         return {}
+
+
+def read_book_highlights(book_id: str) -> List[Dict[str, Any]]:
+    """One book's highlight records, shared with the cache: callers must not mutate them."""
+    if not os.path.exists(HIGHLIGHTS_FILE):
+        return []
+
+    try:
+        _refresh_highlights_cache()
+        if _HIGHLIGHTS_CACHE["snapshot"] is None:
+            _HIGHLIGHTS_CACHE["snapshot"] = pickle.loads(_HIGHLIGHTS_CACHE["blob"])
+        return _HIGHLIGHTS_CACHE["snapshot"].get(book_id, {}).get("highlights", [])
+    except Exception as e:
+        print(f"Error loading highlights: {e}")
+        return []
 
 
 def save_highlights(highlights: Dict[str, Any]) -> None:
@@ -392,7 +425,12 @@ def save_highlights(highlights: Dict[str, Any]) -> None:
         temp_file = HIGHLIGHTS_FILE + '.tmp'
         with open(temp_file, 'w', encoding='utf-8') as f:
             json.dump(highlights, f, ensure_ascii=False, separators=(",", ":"))
+        # The rename keeps the temp file's mtime and size, so this key identifies
+        # exactly what we wrote even if someone else replaces the file right after.
+        key = (HIGHLIGHTS_FILE, *_file_key(temp_file)[1:])
+        blob = pickle.dumps(highlights, protocol=pickle.HIGHEST_PROTOCOL)
         os.replace(temp_file, HIGHLIGHTS_FILE)
+        _HIGHLIGHTS_CACHE.update(key=key, blob=blob, snapshot=None)
     except Exception as e:
         print(f"Error saving highlights: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to save highlights: {e}")
@@ -923,6 +961,7 @@ async def read_chapter(request: Request, book_id: str, chapter_ref: str):
     next_idx = chapter_index + 1 if chapter_index < len(book.spine) - 1 else None
 
     derived = get_book_derived(book_id, book)
+    progress = load_progress().get(book_id) or {}
 
     return templates.TemplateResponse(request, "reader.html", {
         "book": book,
@@ -933,8 +972,12 @@ async def read_chapter(request: Request, book_id: str, chapter_ref: str):
         "chapter_index": chapter_index,
         "book_id": book_id,
         "prev_idx": prev_idx,
-        "next_idx": next_idx
-    })
+        "next_idx": next_idx,
+        "saved_progress": {
+            "chapter_index": progress.get("chapter_index", 0),
+            "scroll_percent": progress.get("scroll_percent", 0),
+        },
+    }, headers={"Cache-Control": "private, no-cache"})  # it embeds the reading position
 
 _IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
 
@@ -1339,14 +1382,14 @@ async def get_all_highlights():
 
 
 @app.get("/api/books/{book_id}/highlights")
-async def get_book_highlights(book_id: str):
+async def get_book_highlights(book_id: str, chapter_index: Optional[int] = None):
     """
-    Returns highlights for a specific book.
+    Returns highlights for a specific book, optionally limited to one chapter.
     """
-    highlights = load_highlights()
     book_highlights = [
         hydrate_highlight_record(hl)
-        for hl in highlights.get(book_id, {}).get('highlights', [])
+        for hl in read_book_highlights(book_id)
+        if chapter_index is None or hl.get("chapter_index") == chapter_index
     ]
     return {"highlights": book_highlights}
 
