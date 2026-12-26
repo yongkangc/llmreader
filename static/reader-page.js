@@ -948,6 +948,7 @@ function unwrapHighlightMarks(highlightId) {
 }
 
 function removeHighlightLocally(highlightId) {
+    noteDrafts.delete(highlightId);
     removeInlineNote(highlightId);
     unwrapHighlightMarks(highlightId);
 
@@ -1480,6 +1481,8 @@ const editorWaiters = []; // called once it is closed
 // Where the page was when it last moved by itself, or null if it may be about to
 let editorLayout = null;
 let inlineNoteSaveTimers = {}; // debounce timers per highlight
+const noteDrafts = new Map(); // edited note texts the server hasn't confirmed, by highlight
+const savingNotes = new Set(); // highlights whose draft is being saved
 
 function insertAfterBlock(mark, el) {
     let blockParent = mark.parentElement;
@@ -1502,7 +1505,7 @@ function createInlineNote(mark, highlightId, noteText) {
     const noteEl = document.createElement('div');
     noteEl.className = 'inline-note';
     noteEl.dataset.forHighlight = highlightId;
-    noteEl.innerHTML = `<div class="inline-note-label"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M12.146.146a.5.5 0 0 1 .708 0l3 3a.5.5 0 0 1 0 .708l-10 10a.5.5 0 0 1-.168.11l-5 2a.5.5 0 0 1-.65-.65l2-5a.5.5 0 0 1 .11-.168l10-10z"/></svg> Note</div><div class="inline-note-text">${escapeHtml(noteText)}</div><div class="inline-note-editor"><textarea class="inline-note-textarea" placeholder="Add your thoughts..."></textarea><div class="inline-note-status"><span class="save-status"></span><span class="inline-note-hint">Esc to close</span></div></div>`;
+    noteEl.innerHTML = `<div class="inline-note-label"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M12.146.146a.5.5 0 0 1 .708 0l3 3a.5.5 0 0 1 0 .708l-10 10a.5.5 0 0 1-.168.11l-5 2a.5.5 0 0 1-.65-.65l2-5a.5.5 0 0 1 .11-.168l10-10z"/></svg> Note</div><div class="inline-note-text">${escapeHtml(noteText)}</div><div class="inline-note-editor"><textarea class="inline-note-textarea" placeholder="Add your thoughts..."></textarea><div class="inline-note-status"><span class="inline-note-hint">Esc to close</span></div></div>`;
 
     // Click on inline note → open in-place editor
     noteEl.addEventListener('click', (e) => {
@@ -1549,8 +1552,7 @@ function openInlineEditor(noteEl, highlightId) {
 
     const textarea = noteEl.querySelector('.inline-note-textarea');
     const highlight = findHighlightById(highlightId);
-    textarea.value = highlight?.note || '';
-    textarea._isEdited = false;
+    textarea.value = noteDrafts.get(highlightId) ?? (highlight?.note || '');
     autoGrowTextarea(textarea);
     textarea.focus({ preventScroll: true }); // revealed below
     // Place cursor at end
@@ -1562,16 +1564,16 @@ function openInlineEditor(noteEl, highlightId) {
 
     // Auto-save on input with debounce
     textarea._inputHandler = () => {
-        textarea._isEdited = true;
-        followCaret();
+        noteDrafts.set(highlightId, textarea.value.trim());
+        expectOwnMovement();
         autoGrowTextarea(textarea);
-        debouncedSaveInlineNote(highlightId, textarea);
+        debouncedSaveInlineNote(highlightId);
     };
     textarea.addEventListener('input', textarea._inputHandler);
 
     // Escape to close
     textarea._keydownHandler = (e) => {
-        followCaret();
+        expectOwnMovement();
         if (e.key === 'Escape') {
             e.preventDefault();
             closeInlineEditor(noteEl, true);
@@ -1604,20 +1606,16 @@ function closeInlineEditor(noteEl, save) {
 
     const noteText = textarea.value.trim();
 
-    // Fire final save. Without edits there is none: the note may be newer elsewhere by now.
-    if (textarea._isEdited && (save || !noteText)) {
-        const highlight = findHighlightById(highlightId);
-        if (highlight) highlight.note = noteText; // reopening it may come before the response
-        saveInlineNoteToServer(highlightId, noteText);
-    }
+    // Without a draft there is nothing to save: the note may be newer elsewhere by now
+    if (save) saveNoteDraft(highlightId);
 
     noteEl.classList.remove('editing');
     activeInlineEditor = null;
     document.getElementById('main').style.scrollBehavior = '';
     editorWaiters.splice(0).forEach(resolve => resolve());
 
-    // If note is now empty, remove the inline note element
-    if (!noteText) {
+    // If note is now empty, remove the inline note element, once that is saved
+    if (!noteText && !noteDrafts.has(highlightId)) {
         noteEl.remove();
         return;
     }
@@ -1636,41 +1634,74 @@ function autoGrowTextarea(textarea) {
     textarea.style.height = textarea.scrollHeight + 'px';
 }
 
-function debouncedSaveInlineNote(highlightId, textarea) {
-    const statusEl = textarea.closest('.inline-note').querySelector('.save-status');
-
-    if (inlineNoteSaveTimers[highlightId]) {
-        clearTimeout(inlineNoteSaveTimers[highlightId]);
-    }
-
-    inlineNoteSaveTimers[highlightId] = setTimeout(async () => {
-        const noteText = textarea.value.trim();
-        if (statusEl) { statusEl.textContent = 'Saving...'; statusEl.style.opacity = '1'; }
-        await saveInlineNoteToServer(highlightId, noteText);
-        if (statusEl) {
-            statusEl.textContent = 'Saved';
-            setTimeout(() => { statusEl.style.opacity = '0'; }, 1500);
-        }
+function debouncedSaveInlineNote(highlightId) {
+    clearTimeout(inlineNoteSaveTimers[highlightId]);
+    inlineNoteSaveTimers[highlightId] = setTimeout(() => {
         delete inlineNoteSaveTimers[highlightId];
+        saveNoteDraft(highlightId);
     }, 600);
 }
 
-async function saveInlineNoteToServer(highlightId, noteText) {
+// Save the draft, if any, and what it is changed to meanwhile. One request at a time, so
+// that an older text can't arrive last. After a failure the draft is kept: it is tried
+// again on the next edit, when the note is closed again and when leaving the page.
+async function saveNoteDraft(highlightId) {
+    if (savingNotes.has(highlightId)) return;
+    savingNotes.add(highlightId);
+    while (noteDrafts.has(highlightId)) {
+        const noteText = noteDrafts.get(highlightId);
+        await saveInlineNoteToServer(highlightId, noteText);
+        if (noteDrafts.get(highlightId) === noteText) break; // failed
+    }
+    savingNotes.delete(highlightId);
+}
+
+// Once the server confirms the text it is no longer a draft.
+async function saveInlineNoteToServer(highlightId, noteText, keepalive = false) {
+    showNoteStatus(highlightId, 'Saving…');
+    let saved = false;
     try {
         const response = await fetch(`${READER.root}/api/highlights/${highlightId}`, {
             method: 'PUT',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ note: noteText })
+            body: JSON.stringify({ note: noteText }),
+            keepalive,
+            signal: AbortSignal.timeout?.(15000) // a stalled request must not hold up later saves
         });
-        const result = await response.json();
-        if (result.success) {
-            const updated = upsertLoadedHighlight(result.highlight);
-            updateHighlightMarkMetadata(updated);
-        }
+        saved = (await response.json()).success === true;
     } catch (error) {
         console.error('Failed to save note:', error);
     }
+    if (saved) {
+        if (noteDrafts.get(highlightId) === noteText) noteDrafts.delete(highlightId);
+        // Only the note: the rest of the response may be older than what is shown
+        const highlight = findHighlightById(highlightId);
+        if (highlight) {
+            highlight.note = noteText;
+            updateHighlightMarkMetadata(highlight);
+        }
+    }
+    showNoteStatus(highlightId, noteDrafts.has(highlightId) ? 'Not saved' : 'Saved');
 }
+
+// Next to the note's label, whether it is open or closed
+function showNoteStatus(highlightId, status) {
+    const noteEl = document.querySelector(`.inline-note[data-for-highlight="${highlightId}"]`);
+    if (!noteEl) return;
+
+    noteEl.dataset.saveStatus = status;
+    if (status !== 'Saved') return;
+    if (!findHighlightById(highlightId)?.note && !noteEl.classList.contains('editing')) noteEl.remove();
+    setTimeout(() => {
+        if (noteEl.dataset.saveStatus === 'Saved') delete noteEl.dataset.saveStatus;
+    }, 1500);
+}
+
+// Leaving the page may cancel a request under way, and there is no time to wait for it
+function saveDraftsOnLeaving() {
+    noteDrafts.forEach((noteText, highlightId) => saveInlineNoteToServer(highlightId, noteText, true));
+}
+window.addEventListener('pagehide', saveDraftsOnLeaving);
 
 function escapeHtml(text) {
     const div = document.createElement('div');
@@ -1708,7 +1739,7 @@ function toggleNoteEditor() {
         noteEl = document.createElement('div');
         noteEl.className = 'inline-note';
         noteEl.dataset.forHighlight = highlightId;
-        noteEl.innerHTML = `<div class="inline-note-label"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M12.146.146a.5.5 0 0 1 .708 0l3 3a.5.5 0 0 1 0 .708l-10 10a.5.5 0 0 1-.168.11l-5 2a.5.5 0 0 1-.65-.65l2-5a.5.5 0 0 1 .11-.168l10-10z"/></svg> Note</div><div class="inline-note-text"></div><div class="inline-note-editor"><textarea class="inline-note-textarea" placeholder="Add your thoughts..."></textarea><div class="inline-note-status"><span class="save-status"></span><span class="inline-note-hint">Esc to close</span></div></div>`;
+        noteEl.innerHTML = `<div class="inline-note-label"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M12.146.146a.5.5 0 0 1 .708 0l3 3a.5.5 0 0 1 0 .708l-10 10a.5.5 0 0 1-.168.11l-5 2a.5.5 0 0 1-.65-.65l2-5a.5.5 0 0 1 .11-.168l10-10z"/></svg> Note</div><div class="inline-note-text"></div><div class="inline-note-editor"><textarea class="inline-note-textarea" placeholder="Add your thoughts..."></textarea><div class="inline-note-status"><span class="inline-note-hint">Esc to close</span></div></div>`;
         noteEl.addEventListener('click', (e) => {
             e.stopPropagation();
             if (!noteEl.classList.contains('editing')) {
@@ -1726,7 +1757,9 @@ function toggleNoteEditor() {
 async function saveNote() {
     const note = document.getElementById('noteInput').value.trim();
     if (!currentHighlightId) return;
-    await saveInlineNoteToServer(currentHighlightId, note);
+    noteDrafts.set(currentHighlightId, note);
+    await saveNoteDraft(currentHighlightId);
+    if (noteDrafts.has(currentHighlightId)) return;
     updateInlineNote(currentHighlightId, note);
     document.getElementById('noteEditor').classList.remove('show');
     hideHighlightPopup();
@@ -1779,10 +1812,12 @@ async function applyBulkTags() {
             throw new Error(result.detail || 'Failed to update highlight tags');
         }
 
-        result.updated_highlights.forEach(highlight => {
-            const updatedHighlight = upsertLoadedHighlight(highlight);
-            updateHighlightMarkMetadata(updatedHighlight);
-            updateInlineNote(updatedHighlight.id, updatedHighlight.note);
+        // Only the tags: a note may have been edited or saved since the response was made
+        result.updated_highlights.forEach(({ id, tags }) => {
+            const highlight = findHighlightById(id);
+            if (!highlight) return;
+            highlight.tags = normalizeHighlightTags(tags || []);
+            updateHighlightMarkMetadata(highlight);
         });
 
         renderBulkTagSuggestions();
@@ -1999,21 +2034,32 @@ function getScrollLayout() {
     return { top: Math.max(0, Math.min(range, main.scrollTop)), range };
 }
 
-// A key pressed in the note may scroll the page to its caret, at the latest by the next frame.
-function followCaret() {
+// The page may move by itself until the next frame: a key pressed in the note can scroll
+// to its caret, and anything resizing the chapter can shift it.
+function expectOwnMovement() {
     editorLayout = null;
     requestAnimationFrame(() => { editorLayout = getScrollLayout(); });
 }
 
 // While a note is being edited the page also moves by itself: when the chapter's height
-// changes, or to follow the caret. Any other scrolling is the reader's, by whatever means.
+// changes (which the observer below may not have reported yet), or to follow the caret.
+// Any other scrolling is the reader's, by whatever means.
 function yieldToScrollingWhileEditing() {
     if (!activeInlineEditor) return;
     const layout = getScrollLayout();
     if (layout.range !== editorLayout?.range) editorLayout = layout;
     else if (Math.abs(layout.top - editorLayout.top) > 2 && !latestJump) startReaderJump('scroll');
 }
-document.getElementById('main').addEventListener('scroll', yieldToScrollingWhileEditing, { passive: true });
+
+function trackEditorMovement() {
+    const main = document.getElementById('main');
+    main.addEventListener('scroll', yieldToScrollingWhileEditing, { passive: true });
+    // Resizing often doesn't scroll. Without noticing it, the next scroll would seem due to it.
+    const resizeObserver = new ResizeObserver(() => { if (activeInlineEditor) expectOwnMovement(); });
+    const content = document.getElementById('chapterContent');
+    [main, content.parentElement, content].forEach(el => resizeObserver.observe(el));
+}
+trackEditorMovement();
 
 // The reader scrolling before `pending` settles supersedes what is waiting for it. While
 // editing a note, yieldToScrollingWhileEditing decides instead.

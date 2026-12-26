@@ -10,12 +10,13 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[1] / "static" / "reader-page.js"
 FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "findActiveSection",
              "progressPayload", "saveProgress", "saveReopenedPage", "scrollToPercent",
-             "canRestoreBeforeLoad", "loadSavedProgress", "scrollSettled", "getScrollLayout", "followCaret", "yieldToScrollingWhileEditing", "yieldToScrolling", "openLink", "isSavedHere",
+             "canRestoreBeforeLoad", "loadSavedProgress", "scrollSettled", "getScrollLayout", "expectOwnMovement", "trackEditorMovement", "yieldToScrollingWhileEditing", "yieldToScrolling", "openLink", "isSavedHere",
              "editorClosed", "restoreSavedPosition", "restoreScrollPosition",
              "trackScrollRatio", "keepPositionOnResize", "cameFromOutsideBook", "findLinkJump",
              "setupTocScrollSpy", "collectSearchRuns", "highlightInChapter",
              "clearInChapterHighlights", "markCurrentMatch", "refreshSearchMatches",
-             "openInlineEditor", "closeInlineEditor", "lowercaseWithOffsets", "canScrollTo",
+             "openInlineEditor", "closeInlineEditor", "saveNoteDraft", "saveInlineNoteToServer", "showNoteStatus",
+             "saveDraftsOnLeaving", "applyBulkTags", "lowercaseWithOffsets", "canScrollTo",
              "scrollToCurrentMatch", "startReaderJump", "jumpToAnchor", "scrollToAnchor",
              "performSearch", "restoreSearch", "decodeEscapes", "findAnchorTarget", "findAndGo",
              "loadHighlights", "jumpToLinkedHighlight", "jumpToLinkedAnchor", "createHighlightInstant", "upsertLoadedHighlight", "findHighlightById",
@@ -82,6 +83,7 @@ FAKE_PROGRESS_PAGE = """
 const READER = { root: '', savedProgress: { chapter_index: 0, scroll_percent: 0.2 }, chapterIndex: 0 }, bookId = 'b', chapterIndex = 0, totalChapters = 1;
 let scrollRestored = true, lastSavedProgress = null, inFlightSave = null;
 let position = 0.1, beaconAccepts = true;
+const noteDrafts = new Map(), savingNotes = new Set();
 let editorLayout = null, sectionOffsetsStale = true, activeInlineEditor = null, editorWaiters = [], latestJump = null, supersedeOpening;
 const openingSuperseded = new Promise(resolve => { supersedeOpening = resolve; });
 const sent = [], requests = [];
@@ -230,7 +232,9 @@ const animate = () => {
     emit('scroll');
 };
 const scrollBy = delta => { main.scrollTop += delta; emit('scroll'); };
-const growTo = height => { main.scrollHeight = height; emit('scroll'); };
+const resizeListeners = [];
+globalThis.ResizeObserver = class { constructor(f) { resizeListeners.push(f); } observe() {} };
+const growTo = height => { main.scrollHeight = height; resizeListeners.forEach(f => f()); }; // without scrolling
 const document = { getElementById: () => main, wasDiscarded: false, referrer: 'https://host/x/' };
 let navigationType = 'navigate';
 Object.defineProperty(globalThis, 'performance', { value: { getEntriesByType: () => [{ type: navigationType }] } });
@@ -420,7 +424,7 @@ NOTE = """
     globalThis.findHighlightById = () => ({ note: 'text' });
     globalThis.autoGrowTextarea = globalThis.saveInlineNoteToServer = () => {};
     globalThis.inlineNoteSaveTimers = {};
-    const makeNote = () => {
+    const makeNote = (id = 'h') => {
         const classes = new Set(), handlers = {};
         const parts = {
             value: '', focus() {}, removeEventListener() {},
@@ -428,14 +432,15 @@ NOTE = """
         };
         return {
             classList: { add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c) },
-            dataset: {}, querySelector: () => parts,
+            dataset: { forHighlight: id }, querySelector: () => parts,
             press: () => handlers.keydown({ key: 'ArrowDown' }), type: () => handlers.input(),
             scrollIntoView() { main.scrollTop += revealBy; }, // the scroll event comes later
         };
     };
     let revealBy = 0;
     globalThis.debouncedSaveInlineNote = () => {};
-    main.addEventListener('scroll', yieldToScrollingWhileEditing);
+    document.querySelector = () => note;
+    trackEditorMovement();
     const note = makeNote()"""
 POSITION = "respond(0, true, false, { chapter_index: 0, scroll_percent: 0.7 })"
 
@@ -454,14 +459,16 @@ def test_editing_a_note_postpones_the_saved_position(before_load):
 
 
 @pytest.mark.parametrize("before_load", [True, False])
-@pytest.mark.parametrize("before_scrolling", ["", "note.press(); nextFrame()", "note.press(); scrollBy(40); nextFrame()"])
+@pytest.mark.parametrize("before_scrolling", ["", "note.press(); nextFrame()", "note.press(); scrollBy(40); nextFrame()",
+                                              "growTo(5100); nextFrame()"])  # an image below it loaded
 def test_scrolling_while_editing_a_note_wins(before_scrolling, before_load):
     # By any means: dragging the scrollbar gives no other events.
     edit = f"openInlineEditor(note, 'h'); {before_scrolling}; scrollBy(300); await settled()"
     opening = f"{edit}; await load()" if before_load else f"await load(); {edit}"
     steps = f"{NOTE}; media = {{}}; restoreScrollPosition(null); {opening}; await {POSITION}; saveProgress(true)"
     position = 340 if "scrollBy" in before_scrolling else 300
-    assert open_chapter(steps, "sent") == [["read"], ["beacon", position / 1000]]  # with the note still open
+    chapter_range = 5000 if "growTo" in before_scrolling else 1000
+    assert open_chapter(steps, "sent") == [["read"], ["beacon", position / chapter_range]]  # with the note still open
     assert open_chapter(f"{steps}; closeInlineEditor(note, true); await settled()", "main.scrollTop") == position
 
 
@@ -476,6 +483,7 @@ def test_scrolling_while_editing_after_the_position_arrived_wins():
     "note.type(); scrollBy(40)",
     "note.type(); main.scrollHeight = 1120; scrollBy(40)",
     "main.scrollHeight = 1500; scrollBy(40)",  # an image above it loaded
+    "growTo(1500); scrollBy(40)",
     # Turning the phone puts the position back two frames later.
     "scrollRatio = 0.04; keepPositionOnResize(); main.clientHeight = 50; emit('scroll'); nextFrame(); nextFrame(); emit('scroll')",
 ])
@@ -773,34 +781,106 @@ def test_editing_a_note_does_not_block_saving_for_good_on_a_link(target, jump):
     assert open_chapter(steps, "scrollRestored") is True
 
 
-# Opening shows the loaded text; `edit` types and closes; writes are recorded.
-WRITES = f"""{NOTE}; const writes = [], record = {{ note: 'old' }};
-    globalThis.findHighlightById = () => record;
-    globalThis.saveInlineNoteToServer = (id, text) => writes.push(text);
-    note.remove = () => writes.push('removed');
-    const edit = text => {{ note.querySelector().value = text; note.type(); }}"""
+# `edit` types, and `answer(i, ok)` responds to the i-th write. The server's copy is `server`.
+WRITES = f"""{NOTE}; const writes = [], answers = [], record = {{ id: 'h', note: 'old', tags: [] }};
+    let server = 'old', removed = false;
+    globalThis.saveInlineNoteToServer = saveNoteForReal;
+    globalThis.updateHighlightMarkMetadata = globalThis.renderBulkTagSuggestions = () => {{}};
+    globalThis.findHighlightById = id => id === record.id ? record : undefined;
+    globalThis.fetch = (url, {{ body, keepalive }}) => {{
+        const text = JSON.parse(body).note;
+        writes.push(keepalive ? [text, 'leaving'] : text);
+        return new Promise((resolve, reject) => answers.push(async ok => {{
+            if (ok) server = text;
+            if (ok === null) reject(new Error('offline'));
+            else resolve({{ ok, json: async () => ok ? {{ success: true, highlight: {{ id: 'h', note: text }} }} : {{ detail: 'no' }} }});
+            await settled();
+        }}));
+    }};
+    const answer = (i, ok = true) => answers[i](ok);
+    note.remove = () => {{ removed = true; }};
+    const open = () => openInlineEditor(note, 'h'), close = () => closeInlineEditor(note, true);
+    const edit = text => {{ note.querySelector().value = text; note.type(); }};
+    const status = () => note.dataset.saveStatus"""
+
+
+def write_notes(steps: str, result: str):
+    setup = OPENING_CHAPTER + "const saveNoteForReal = saveInlineNoteToServer;"
+    return run_js(f"(async () => {{ {WRITES}; {steps}; return {result}; }})()", setup)
 
 
 @pytest.mark.parametrize("steps, expected", [
     ("", []),  # it may be newer on the server by now
     ("edit('new')", ["new"]),
-    ("edit('new'); edit('old')", ["old"]),  # an earlier save may be under way
-    ("edit('')", ["", "removed"]),
+    ("edit('')", [""]),
+    ("edit('new'); saveNoteDraft('h'); await answer(0)", ["new"]),  # autosaved while open
 ])
 def test_only_edited_notes_are_written(steps, expected):
-    steps = f"{WRITES}; openInlineEditor(note, 'h'); {steps}; closeInlineEditor(note, true)"
-    assert open_chapter(steps, "writes") == expected
+    assert write_notes(f"open(); {steps}; close(); await settled()", "writes") == expected
 
 
 def test_a_new_note_closed_without_typing_is_removed_but_not_written():
-    steps = f"{WRITES}; record.note = ''; openInlineEditor(note, 'h'); closeInlineEditor(note, true)"
-    assert open_chapter(steps, "writes") == ["removed"]
+    assert write_notes("record.note = ''; open(); close()", "[removed, writes]") == [True, []]
+
+
+@pytest.mark.parametrize("failure", ["false", "null"])
+def test_an_edit_that_was_not_saved_says_so_and_is_saved_by_closing_it_again(failure):
+    steps = f"open(); edit('new'); close(); const pending = status(); await answer(0, {failure})"
+    # Shown as unsaved, and not taken for what the server has.
+    assert write_notes(steps, "[pending, status(), record.note]") == ["Saving…", "Not saved", "old"]
+    steps += "; open(); const shown = note.querySelector().value; close(); await answer(1)"
+    assert write_notes(steps, "[shown, writes, server, status(), record.note]") \
+        == ["new", ["new", "new"], "new", "Saved", "new"]
+    assert write_notes(f"{steps}; open(); close()", "writes.length") == 2  # nothing left to save
+
+
+def test_an_emptied_note_stays_until_that_is_saved():
+    steps = "open(); edit(''); close(); await answer(0, null)"
+    assert write_notes(steps, "[removed, status()]") == [False, "Not saved"]
+    assert write_notes(f"{steps}; open(); close(); await answer(1)", "[removed, server]") == [True, ""]
 
 
 def test_reopening_a_note_before_its_save_is_answered_shows_the_new_text():
-    steps = f"""{WRITES}; openInlineEditor(note, 'h'); edit('new'); closeInlineEditor(note, true);
-        openInlineEditor(note, 'h'); const shown = note.querySelector().value; closeInlineEditor(note, true)"""
-    assert open_chapter(steps, "[shown, writes]") == ["new", ["new"]]
+    steps = "open(); edit('new'); close(); open(); const shown = note.querySelector().value; close(); await answer(0)"
+    assert write_notes(steps, "[shown, writes, record.note]") == ["new", ["new"], "new"]
+
+
+@pytest.mark.parametrize("ok", ["true", "false"])
+def test_a_note_changed_while_saving_is_saved_after_that(ok):
+    # Never both at once: the older text could arrive last.
+    steps = "open(); edit('a'); saveNoteDraft('h'); edit('ab'); close(); await settled()"
+    assert write_notes(steps, "writes") == ["a"]
+    steps += f"; await answer(0, {ok})"
+    assert write_notes(steps, "[writes, status()]") == [["a", "ab"], "Saving…"]
+    assert write_notes(f"{steps}; await answer(1)", "[server, record.note, status(), noteDrafts.size]") \
+        == ["ab", "ab", "Saved", 0]
+
+
+def test_leaving_the_page_saves_what_is_not_saved_yet():
+    steps = "open(); edit('a'); saveNoteDraft('h'); edit('ab'); saveDraftsOnLeaving()"
+    assert write_notes(steps, "writes") == ["a", ["ab", "leaving"]]
+    assert write_notes("open(); close(); saveDraftsOnLeaving()", "writes") == []
+
+
+def test_a_highlight_deleted_while_its_note_is_saved_stays_deleted():
+    steps = """globalThis.removeInlineNote = globalThis.unwrapHighlightMarks = globalThis.updateBulkHighlightToolbar = () => {};
+        globalThis.selectedHighlightIds = new Set(); globalThis.lastHighlightId = globalThis.currentHighlightId = null;
+        globalThis.loadedHighlights = [record];
+        globalThis.findHighlightById = id => loadedHighlights.find(h => h.id === id);
+        open(); edit('new'); close(); removeHighlightLocally('h'); await answer(0, false); saveDraftsOnLeaving()"""
+    assert write_notes(steps, "[loadedHighlights, writes]") == [[], ["new"]]
+
+
+def test_tagging_highlights_leaves_their_notes_alone():
+    # The response was made before the note was saved.
+    steps = """globalThis.selectedHighlightIds = new Set(['h']); globalThis.currentHighlightId = null;
+        globalThis.parseHighlightTagInput = () => ['tag'];
+        record.note = 'new'; open(); edit('newer');
+        globalThis.fetch = async () => ({ ok: true, json: async () => (
+            { success: true, updated_highlights: [{ id: 'h', note: 'old', tags: ['tag'] }] }) });
+        await applyBulkTags()"""
+    assert write_notes(steps, "[record.note, record.tags, note.querySelector().value, noteDrafts.get('h')]") \
+        == ["new", ["tag"], "newer", "newer"]
 
 
 # Read-aloud starts at a paragraph `top` px down that is taller than the window.

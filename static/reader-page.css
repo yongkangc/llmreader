@@ -365,6 +365,12 @@ mark.highlight.has-note::after {
     width: 10px;
     height: 10px;
 }
+.inline-note[data-save-status] .inline-note-label::after {
+    content: "· " attr(data-save-status);
+}
+.inline-note[data-save-status="Not saved"] .inline-note-label::after {
+    color: var(--accent-error);
+}
 .inline-note .inline-note-text {
     color: var(--text-primary);
     white-space: pre-wrap;
@@ -410,14 +416,11 @@ mark.highlight.has-note::after {
 .inline-note .inline-note-status {
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    justify-content: flex-end;
     margin-top: 4px;
     font-size: 0.75em;
     color: var(--text-tertiary, var(--text-secondary));
     opacity: 0.7;
-}
-.inline-note .inline-note-status .save-status {
-    transition: opacity 0.3s;
 }
 .inline-note .inline-note-hint {
     font-size: 0.75em;
