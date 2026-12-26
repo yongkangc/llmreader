@@ -154,32 +154,6 @@ def test_book_highlights_can_be_limited_to_a_chapter(library):
     assert client.get("/api/books/b/highlights?chapter_index=1").json()["highlights"][0]["note"] == "edited"
 
 
-def test_reader_page_embeds_saved_position(library):
-    client, tmp = library
-    make_book(tmp / "p_data", ["one", "two"])
-    fresh = client.get("/read/p_data/1")
-    assert 'savedProgress: {"chapter_index": 0, "scroll_percent": 0}' in fresh.text
-
-    client.put("/api/books/p_data/progress", json={"chapter_index": 1, "scroll_percent": 0.53, "total_chapters": 2})
-    page = client.get("/read/p_data/1")
-    assert 'savedProgress: {"chapter_index": 1, "scroll_percent": 0.53}' in page.text
-    assert "no-cache" in page.headers["cache-control"]
-
-
-@pytest.mark.parametrize("stored", [
-    [1], "x", None, 5, {"s_data": [1]}, {"s_data": None}, {"s_data": "x"}, {"s_data": 5},
-])
-def test_malformed_stored_progress_does_not_break_the_reader_page(library, stored):
-    client, tmp = library
-    make_book(tmp / "s_data", ["one"])
-    progress_file = Path(server.PROGRESS_FILE)
-    progress_file.write_text(json.dumps(stored))
-    page = client.get("/read/s_data/0")
-    assert page.status_code == 200
-    assert 'savedProgress: {"chapter_index": 0, "scroll_percent": 0}' in page.text
-    assert json.loads(progress_file.read_text()) == stored
-
-
 def test_saving_progress_preserves_other_books_records(library):
     client, tmp = library
     make_book(tmp / "s_data", ["one"])
@@ -195,28 +169,21 @@ def test_saving_progress_preserves_other_books_records(library):
     assert stored == others
 
 
-def page_highlights(client, url):
+def page_has_notes(client, url):
     page = client.get(url)
     assert page.status_code == 200
-    return json.loads(re.search(r"^ *highlights: (.*),$", page.text, re.M).group(1))
+    return json.loads(re.search(r"^ *hasNotes: (.*),$", page.text, re.M).group(1))
 
 
-def test_reader_page_embeds_its_chapters_highlights(library):
+def test_reader_page_tells_whether_its_chapter_has_notes(library):
     client, tmp = library
     make_book(tmp / "n_data", ["one", "two"])
-    hostile = "</script><script>alert('1')</script>\u2028&"
     server.save_highlights({"n_data": {"highlights": [
-        {"id": "1", "chapter_index": 0}, {"id": "2", "chapter_index": 1, "text": hostile, "note": hostile},
+        {"id": "1", "chapter_index": 0, "note": " \n"}, {"id": "2", "chapter_index": 1, "note": "secret"},
     ]}})
-    assert hostile not in client.get("/read/n_data/1").text
-    embedded = page_highlights(client, "/read/n_data/1")
-    assert (embedded[0]["text"], embedded[0]["note"]) == (hostile, hostile)
-    for i in range(2):
-        api = client.get(f"/api/books/n_data/highlights?chapter_index={i}").json()["highlights"]
-        assert page_highlights(client, f"/read/n_data/{i}") == api
-        assert len(api) == 1
-    client.put("/api/highlights/2", json={"note": "mine"})
-    assert page_highlights(client, "/read/n_data/1")[0]["note"] == "mine"
+    assert [page_has_notes(client, f"/read/n_data/{i}") for i in range(2)] == [False, True]
+    # Not the notes themselves, which may be outdated once the page is used.
+    assert "secret" not in client.get("/read/n_data/1").text
 
 
 @pytest.mark.parametrize("entry, ids", [
@@ -227,7 +194,7 @@ def test_damaged_highlight_records_are_skipped(library, entry, ids):
     client, tmp = library
     make_book(tmp / "d_data", ["one"])
     server.save_highlights({"d_data": entry})
-    assert [h["id"] for h in page_highlights(client, "/read/d_data/0")] == ids
+    assert page_has_notes(client, "/read/d_data/0") is False
     assert [h["id"] for h in client.get("/api/books/d_data/highlights").json()["highlights"]] == ids
 
 
@@ -238,7 +205,7 @@ def test_malformed_notes_already_stored_stay_readable(library, stored, text):
     client, tmp = library
     make_book(tmp / "m_data", ["one"])
     server.save_highlights({"m_data": {"highlights": [{"id": "1", "chapter_index": 0, "text": "one", "note": stored}]}})
-    assert page_highlights(client, "/read/m_data/0")[0]["note"] == text
+    assert page_has_notes(client, "/read/m_data/0") is bool(text)
     assert client.get("/api/books/m_data/highlights").json()["highlights"][0]["note"] == text
     assert (f"Note: {text}\n" in server.export_to_obsidian_markdown()) is bool(text)
 

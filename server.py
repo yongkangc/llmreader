@@ -957,11 +957,6 @@ async def read_chapter(request: Request, book_id: str, chapter_ref: str):
     next_idx = chapter_index + 1 if chapter_index < len(book.spine) - 1 else None
 
     derived = get_book_derived(book_id, book)
-    # Damaged progress only costs the reading position, not the page
-    all_progress = load_progress()
-    progress = all_progress.get(book_id) if isinstance(all_progress, dict) else None
-    if not isinstance(progress, dict):
-        progress = {}
 
     return templates.TemplateResponse(request, "reader.html", {
         "book": book,
@@ -973,12 +968,8 @@ async def read_chapter(request: Request, book_id: str, chapter_ref: str):
         "book_id": book_id,
         "prev_idx": prev_idx,
         "next_idx": next_idx,
-        "saved_progress": {
-            "chapter_index": progress.get("chapter_index", 0),
-            "scroll_percent": progress.get("scroll_percent", 0),
-        },
-        "highlights": chapter_highlights(book_id, chapter_index),
-    }, headers={"Cache-Control": "private, no-cache"})  # it embeds the reading position and highlights
+        "has_notes": any(hl["note"].strip() for hl in chapter_highlights(book_id, chapter_index)),
+    })
 
 _IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
 

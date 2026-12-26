@@ -203,14 +203,16 @@ function setupTocScrollSpy() {
         sectionOffsetsStale = false;
     }
 
-    // Whether scrolling moves any section's anchor within the content, as it or an element
-    // around it is pinned to the window.
-    function hasPinnedSection() {
-        const checked = new Set([main]);
+    // Whether scrolling can move a section's anchor within the content: it is pinned to the
+    // window (or inside something that is), or in a box that scrolls by itself.
+    function hasMovingSection() {
+        const checked = new Set([main, document.getElementById('chapterContent')]);
         return sections.some(({ el }) => {
             for (let e = el; e && !checked.has(e); e = e.parentElement) {
                 checked.add(e);
-                if (/sticky|fixed/.test(getComputedStyle(e).position)) return true;
+                const { position, overflowY } = getComputedStyle(e);
+                if (/sticky|fixed/.test(position)) return true;
+                if (overflowY !== 'visible' && e.scrollHeight > e.clientHeight) return true;
             }
             return false;
         });
@@ -218,13 +220,13 @@ function setupTocScrollSpy() {
 
     let ticking = false;
     let currentLink = null;
-    let isPinned = false;
+    let alwaysMeasure = false;
     function update() {
         ticking = false;
         if (sections === null) collectSections();
         if (sections.length < 2) return;
-        if (sectionOffsetsStale) isPinned = hasPinnedSection();
-        if (sectionOffsetsStale || isPinned) measureSections();
+        if (sectionOffsetsStale) alwaysMeasure = hasMovingSection();
+        if (sectionOffsetsStale || alwaysMeasure) measureSections();
 
         const active = findActiveSection(sections, main.scrollTop + main.clientHeight * 0.25)?.link;
         if (!active) return;
@@ -252,14 +254,15 @@ function setupTocScrollSpy() {
     const resizeObserver = new ResizeObserver(onLayoutChange);
     const content = document.getElementById('chapterContent');
     [main, content.parentElement, content].forEach(el => resizeObserver.observe(el));
-    // Switching notes can move them too without changing the chapter's height
+    // Within a box of fixed height, or between two places, things can also change without
+    // changing the chapter's height: switching notes,
     content.addEventListener('focusin', () => { sectionOffsetsStale = true; });
-    // So can showing highlights and notes in a box of fixed height,
+    // showing highlights and notes,
     new MutationObserver(onLayoutChange).observe(content, { childList: true, subtree: true });
-    // opening one <details> that closes another, or scrolling a box in the chapter
-    // (not #main, which is around it). These events don't bubble.
-    content.addEventListener('toggle', onLayoutChange, true);
-    content.addEventListener('scroll', onLayoutChange, true);
+    // opening one <details> that closes another, and images, media or fonts arriving. Most of
+    // these events don't bubble.
+    ['toggle', 'load', 'error', 'loadedmetadata'].forEach(type => content.addEventListener(type, onLayoutChange, true));
+    document.fonts?.addEventListener('loadingdone', onLayoutChange);
 
     function revealLinkIfHidden(link) {
         const sidebar = document.getElementById('sidebar');
@@ -998,20 +1001,15 @@ async function fetchHighlights(timeout) {
     }
 }
 
-// Show the chapter's highlights and notes. When the page's own copy can't be stale (see
-// canShowBeforeLoad) it is used right away; otherwise they are requested after load.
+// Show the chapter's highlights and notes. They are requested rather than part of the page,
+// which can be older than changes made elsewhere: editing an old note would undo those.
 async function loadHighlights() {
     try {
-        let highlights = READER.highlights;
-        if (canShowBeforeLoad()) {
-            await null; // let this script finish setting up first
-        } else {
-            await pageLoaded;
-            highlights = await fetchHighlights(5000).catch(error => {
-                console.error('Failed to load highlights, trying again:', error);
-                return fetchHighlights();
-            });
-        }
+        await pageLoaded;
+        const highlights = await fetchHighlights(5000).catch(error => {
+            console.error('Failed to load highlights, trying again:', error);
+            return fetchHighlights();
+        });
 
         // Without those made on this page in the meantime, which are shown already
         const savedHighlights = highlights
@@ -1976,7 +1974,7 @@ function requestProgressUpdate() {
 // so short that its end looks reached (which marks the book completed for good).
 let scrollRestored = false;
 // Notes still to be shown make it look shorter too, see saveProgress
-let notesPending = READER.highlights.some(({ note }) => note?.trim());
+let notesPending = READER.hasNotes;
 highlightsReady.then(() => { notesPending = false; });
 
 function scrollToPercent(percent) {
@@ -1984,40 +1982,6 @@ function scrollToPercent(percent) {
     main.scrollTo({ top: percent * (main.scrollHeight - main.clientHeight), behavior: 'instant' });
     scrollRatio = percent; // a resize may come before the scroll event
     updateReadingProgress();
-}
-
-// Whether this page was opened from somewhere other than this book, e.g. the library.
-// No referrer (bookmarks, typed URLs) could be either, so it doesn't count.
-function cameFromOutsideBook() {
-    if (!document.referrer) return false;
-    // Reader URLs are {root}/read/{book}/{chapter}, so siblings share a directory.
-    const bookUrl = url => {
-        const { href } = new URL('.', url);
-        try { return decodeURI(href); } catch (e) { return href; } // e.g. a bare % in the name
-    };
-    return bookUrl(document.referrer) !== bookUrl(window.location.href);
-}
-
-// Usually highlights and the position are requested after load: coming from this book (or
-// a reload of it, or going back) the page can be rendered before the outgoing one's last
-// saves arrive, or be a reused old copy. Opening a book from elsewhere the page is
-// current unless it was left only just now, and without media that is still to change
-// the chapter's height all of it can be shown right away.
-function canShowBeforeLoad() {
-    const navigation = performance.getEntriesByType('navigation')[0];
-    return navigation?.type === 'navigate' && !document.wasDiscarded && cameFromOutsideBook() && !wasJustLeft() &&
-        !document.getElementById('chapterContent').querySelector('img, image, picture, video, iframe, object, embed');
-}
-
-// Whether this browser left the book so recently that its last saves (position, notes) may
-// not have arrived when this page was rendered.
-function wasJustLeft() {
-    try {
-        const age = Date.now() - Number(localStorage.getItem(`readerLeft:${bookId}`));
-        return age >= 0 && age < 10000;
-    } catch (e) {
-        return false; // storage is off
-    }
 }
 
 async function loadSavedProgress() {
@@ -2042,43 +2006,25 @@ function linksToSpot() {
 }
 
 async function restoreScrollPosition() {
-    if (canShowBeforeLoad()) {
-        await highlightsReady; // notes make the chapter longer
-        if (!linksToSpot() && isSavedHere(READER.savedProgress)) scrollToPercent(READER.savedProgress.scroll_percent);
-    } else {
-        await pageLoaded;
-        const progress = linksToSpot() ? null : await loadSavedProgress();
-        if (isSavedHere(progress)) {
-            // Small delay to ensure content is fully rendered
-            await new Promise(resolve => setTimeout(resolve, 100));
-            // Without its notes the chapter may fit the window, which would be saved as 0%
-            const main = document.getElementById('main');
-            if (notesPending && main.scrollHeight <= main.clientHeight) await highlightsReady;
-            if (!linksToSpot()) scrollToPercent(progress.scroll_percent);
-        }
-    }
     await pageLoaded;
+    const progress = linksToSpot() ? null : await loadSavedProgress();
+    if (isSavedHere(progress)) {
+        // Notes make the chapter longer. They usually arrive about now, but may be late.
+        await Promise.race([highlightsReady, new Promise(resolve => setTimeout(resolve, 100))]);
+        // Without them the chapter may even fit the window, which would be saved as 0%
+        const main = document.getElementById('main');
+        if (notesPending && main.scrollHeight <= main.clientHeight) await highlightsReady;
+        if (!linksToSpot()) scrollToPercent(progress.scroll_percent);
+    }
     scrollRestored = true;
 }
 
-function progressPayload(scrollPercent) {
+function progressPayload() {
     return JSON.stringify({
         chapter_index: chapterIndex,
-        scroll_percent: scrollPercent,
+        scroll_percent: getScrollPercent(),
         total_chapters: totalChapters
     });
-}
-
-// The position once the notes embedded in the page are shown, without showing them.
-function getScrollPercentWithNotes() {
-    const notes = READER.highlights.filter(({ id, note }) => note?.trim() && !findHighlightById(id));
-    applyHighlightsToDOM(notes);
-    const percent = getScrollPercent();
-    for (const { id } of notes) {
-        removeInlineNote(id);
-        unwrapHighlightMarks(id);
-    }
-    return percent;
 }
 
 // Skip saves that would send the same position again (load + restore, or
@@ -2088,17 +2034,14 @@ let inFlightSave = null;
 
 function saveProgress(finalSave = false) {
     if (!scrollRestored) return;
-    let scrollPercent = getScrollPercent();
-    // This would mark the book completed for good, but maybe its end only looks reached.
-    if (notesPending && overallPercentFor(scrollPercent) >= 100) {
-        if (!finalSave) {
-            highlightsReady.then(() => saveProgress());
-            return;
-        }
-        scrollPercent = getScrollPercentWithNotes(); // the page may not live to see them
+    // This would mark the book completed for good, but maybe its end only looks reached. A page
+    // that is being left can't wait to find out.
+    if (!finalSave && notesPending && overallPercentFor(getScrollPercent()) >= 100) {
+        highlightsReady.then(() => saveProgress());
+        return;
     }
     const url = `${READER.root}/api/books/${bookId}/progress`;
-    const body = progressPayload(scrollPercent);
+    const body = progressPayload();
     if (body === lastSavedProgress) return;
     // An ordinary request still in flight may be cancelled with the page, so a final
     // save doesn't count on it.
@@ -2145,13 +2088,9 @@ document.getElementById('main').addEventListener('scroll', () => {
 }, { passive: true });
 
 // Persist during lifecycle transitions where beforeunload is unreliable.
-function leavePage() {
-    try { localStorage.setItem(`readerLeft:${bookId}`, Date.now()); } catch (e) { /* storage is off */ }
-    saveProgress(true);
-}
-window.addEventListener('pagehide', leavePage);
+window.addEventListener('pagehide', () => saveProgress(true));
 document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') leavePage();
+    if (document.visibilityState === 'hidden') saveProgress(true);
 });
 updateReadingProgress();
 
