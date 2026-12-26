@@ -965,6 +965,10 @@ async def read_chapter(request: Request, book_id: str, chapter_ref: str):
             "chapter_index": progress.get("chapter_index", 0),
             "scroll_percent": progress.get("scroll_percent", 0),
         },
+        "has_notes": any(
+            h.get("chapter_index") == chapter_index and (h.get("note") or "").strip()
+            for h in read_book_highlights(book_id)
+        ),
     }, headers={"Cache-Control": "private, no-cache"})  # it embeds the reading position
 
 _IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)

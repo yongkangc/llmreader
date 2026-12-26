@@ -165,6 +165,19 @@ def test_reader_page_embeds_saved_position(library):
     assert "no-cache" in page.headers["cache-control"]
 
 
+def test_reader_page_tells_whether_the_chapter_has_notes(library):
+    client, tmp = library
+    make_book(tmp / "n_data", ["one", "two", "three"])
+    server.save_highlights({"n_data": {"highlights": [
+        {"id": "1", "chapter_index": 0}, {"id": "2", "chapter_index": 0, "note": " "},
+        {"id": "3", "chapter_index": 1, "note": "mine"},
+    ]}})
+    assert [f"hasNotes: {hint}" in client.get(f"/read/n_data/{i}").text
+            for i, hint in enumerate(["false", "true", "false"])] == [True] * 3
+    client.put("/api/highlights/3", json={"note": ""})
+    assert "hasNotes: false" in client.get("/read/n_data/1").text
+
+
 def test_sized_images_are_lazy_loaded_unsized_are_not():
     html = '<img src="a" width="1" height="2"><img src="b"><img loading="eager" width="1" height="1" src="c">'
     out = server.lazy_load_sized_images(html)

@@ -11,7 +11,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "static" / "reader-page.js"
 FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "findActiveSection",
              "progressPayload", "saveProgress", "saveReopenedPage", "scrollToPercent",
              "canRestoreBeforeLoad", "loadSavedProgress", "scrollSettled", "openLink", "isSavedHere",
-             "editorClosed", "restoreBeforeLoad", "restoreAfterLoad", "restoreScrollPosition",
+             "editorClosed", "restoreSavedPosition", "restoreScrollPosition",
              "trackScrollRatio", "keepPositionOnResize", "cameFromOutsideBook", "findLinkJump",
              "setupTocScrollSpy", "collectSearchRuns", "highlightInChapter",
              "clearInChapterHighlights", "markCurrentMatch", "refreshSearchMatches",
@@ -79,7 +79,7 @@ function restore(paragraphs, highlights) {
 
 # Records each save as [transport, scroll_percent]; tests settle the fetches themselves.
 FAKE_PROGRESS_PAGE = """
-const READER = { root: '', savedProgress: { chapter_index: 0, scroll_percent: 0.2 } }, bookId = 'b', chapterIndex = 0, totalChapters = 1;
+const READER = { root: '', savedProgress: { chapter_index: 0, scroll_percent: 0.2 }, hasNotes: false }, bookId = 'b', chapterIndex = 0, totalChapters = 1;
 let scrollRestored = true, lastSavedProgress = null, inFlightSave = null;
 let position = 0.1, beaconAccepts = true;
 let sectionOffsetsStale = true, activeInlineEditor = null, onEditorClosed = () => {}, latestJump = null, supersedeOpening;
@@ -285,39 +285,35 @@ def test_failed_position_request_falls_back_to_the_rendered_one(failure):
     assert open_chapter(steps, "main.scrollTop") == 200
 
 
-@pytest.mark.parametrize("reader, expected", [
-    ("", 400),  # notes made the chapter longer: same percentage
-    ("scrollBy(-50)", 150), ("startReaderJump('tts')", 200), ("activeInlineEditor = {}", 200),
-])
-def test_notes_arriving_after_an_early_restore_keep_the_percentage(reader, expected):
-    steps = f"restoreScrollPosition(null); await settled(); {reader}; main.scrollHeight = 2100; await showHighlights()"
-    assert open_chapter(steps, "main.scrollTop") == expected
-
-
-def test_highlights_without_notes_do_not_scroll_again():
-    # It would cancel a scroll that is just starting, e.g. a wheel tick or PageDown.
-    steps = "restoreScrollPosition(null); await settled(); main.animation = 450; await showHighlights(); animate()"
+def test_chapters_without_notes_do_not_wait_for_highlights():
+    steps = "restoreScrollPosition(null); await load(); scrollBy(100); saveProgress(true)"
+    assert open_chapter(steps, "sent") == [["beacon", 0.3]]
+    # Highlights arriving later leave the page alone, even a scroll that is just starting.
+    steps += "; main.animation = 450; await showHighlights(); animate()"
     assert open_chapter(steps, "main.scrollTop") == 450
 
 
-def test_nothing_is_saved_until_late_notes_arrive_or_the_reader_scrolls():
-    # Without its notes the chapter fits the window, so its own position is 0%.
-    steps = "main.scrollHeight = 100; restoreScrollPosition(null); await load(); saveProgress(); saveProgress(true)"
-    assert open_chapter(steps, "sent") == []
-    arrive = "main.scrollHeight = 1100; await showHighlights(); saveProgress(true)"
-    assert open_chapter(f"{steps}; {arrive}", "[main.scrollTop, sent]") == [200, [["beacon", 0.2]]]
-    # A highlight just made can be edited before the others arrive.
-    steps = f"{NOTE}; {steps}; openInlineEditor(note, 'h'); {arrive}"
-    assert open_chapter(steps, "[main.scrollTop, sent]") == [0, []]
-    steps += "; closeInlineEditor(note, true); await settled(); saveProgress(true)"
-    assert open_chapter(steps, "[main.scrollTop, sent]") == [200, [["beacon", 0.2]]]
+# Without its notes the chapter fits the window, so its own position is 0%.
+WITHOUT_NOTES = "READER.hasNotes = true; main.scrollHeight = 100; restoreScrollPosition(null); await settled()"
+NOTES_ARRIVE = "main.scrollHeight = 2100; await showHighlights(); saveProgress(true)"
 
 
-def test_stalled_highlights_do_not_block_saving_once_the_reader_scrolls():
-    steps = "restoreScrollPosition(null); await load(); scrollBy(100); await settled(); saveProgress(true)"
-    assert open_chapter(steps, "sent") == [["beacon", 0.3]]
-    # Notes arriving after that leave the page alone.
-    assert open_chapter(steps + "; main.scrollHeight = 2100; await showHighlights()", "main.scrollTop") == 300
+@pytest.mark.parametrize("while_waiting", [
+    "saveProgress(true)",
+    "main.clientHeight = 50; keepPositionOnResize(); nextFrame(); nextFrame(); emit('scroll')",
+])
+def test_the_position_waits_for_late_notes(while_waiting):
+    steps = f"{WITHOUT_NOTES}; await load(); {while_waiting}; {NOTES_ARRIVE}"
+    assert open_chapter(steps, "[getScrollPercent(), sent]") == [0.2, [["beacon", 0.2]]]
+
+
+def test_notes_that_arrive_early_restore_the_position_before_load():
+    assert open_chapter(f"{WITHOUT_NOTES}; {NOTES_ARRIVE}", "[main.scrollTop, sent]") == [400, []]
+
+
+def test_a_jump_while_waiting_for_notes_wins():
+    steps = f"{WITHOUT_NOTES}; startReaderJump('tts'); await load(); {NOTES_ARRIVE}"
+    assert open_chapter(steps, "main.scrollTop") == 0
 
 
 # Each kind of link, and the jump it depends on.
@@ -455,6 +451,14 @@ def test_editing_a_note_postpones_the_saved_position(before_load):
     assert open_chapter(steps, "[main.scrollTop, sent]") == [40, [["read"]]]
     steps += "; closeInlineEditor(other, true); await settled(); saveProgress(true)"
     assert open_chapter(steps, "[getScrollPercent(), sent]") == [0.7, [["read"], ["beacon", 0.7]]]
+
+
+@pytest.mark.parametrize("saved", ["chapter_index: 1, scroll_percent: 0.7", "chapter_index: 0, scroll_percent: 0"])
+def test_editing_a_note_does_not_block_saving_with_nothing_to_restore(saved):
+    steps = f"""{NOTE}; READER.hasNotes = true; navigationType = 'reload'; restoreScrollPosition(null);
+        await load(); openInlineEditor(note, 'h'); scrollBy(100);
+        await respond(0, true, false, {{ {saved} }}); saveProgress(true)"""
+    assert open_chapter(steps, "[main.scrollTop, sent]") == [100, [["read"], ["beacon", 0.1]]]
 
 
 def test_picking_a_section_while_editing_a_note_wins():
@@ -694,7 +698,7 @@ def test_scrolling_away_from_a_stalled_link_allows_saving(link, early):
     scroll, load = "scrollBy(300)", "await load()"
     steps = "; ".join([scroll, load] if early else [load, scroll])
     steps = f"""window.location.{link}; restoreScrollPosition(linkJump); saveProgress(true); {steps};
-        await settled(); emit('scrollend'); await settled(); saveProgress(true)"""
+        await settled(); saveProgress(true)"""  # may still be moving: no scrollend yet
     # The late jump checks latestJump before it scrolls.
     assert open_chapter(steps, "[sent, latestJump?.kind]") == [[["beacon", 0.3]], "scroll"]
 

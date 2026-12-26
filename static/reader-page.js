@@ -1911,14 +1911,11 @@ function requestProgressUpdate() {
 // so short that its end looks reached (which marks the book completed for good).
 let scrollRestored = false;
 
-// Scroll to a saved position. Returns where that is and in what scroll range.
 function scrollToPercent(percent) {
     const main = document.getElementById('main');
-    const range = main.scrollHeight - main.clientHeight;
-    main.scrollTo({ top: percent * range, behavior: 'instant' });
+    main.scrollTo({ top: percent * (main.scrollHeight - main.clientHeight), behavior: 'instant' });
     scrollRatio = percent; // a resize may come before the scroll event
     updateReadingProgress();
-    return { top: main.scrollTop, range };
 }
 
 // Whether this page was opened from somewhere other than this book, e.g. the library.
@@ -2006,33 +2003,19 @@ async function editorClosed() {
     }
 }
 
-// The page is ready for reading, but highlights aren't in yet, and their notes make the
-// chapter longer. Go to the same percentage again then, unless the reader scrolled.
-// Resolves when either happens; until then the page's own percentage means nothing
-// (without the notes there may be nothing to scroll), so it must not be saved.
-async function restoreBeforeLoad(percent) {
-    const mainContainer = document.getElementById('main');
-    const { top, range } = scrollToPercent(percent);
-    let onScroll;
-    const scrolled = new Promise(resolve => {
-        onScroll = () => {
-            if (!activeInlineEditor && Math.abs(mainContainer.scrollTop - top) > 2) resolve();
-        };
-    });
-    mainContainer.addEventListener('scroll', onScroll, { passive: true });
-    const notesShown = highlightsReady.then(editorClosed).then(() => true);
-    const settled = await Promise.race([notesShown, scrolled, openingSuperseded]);
-    mainContainer.removeEventListener('scroll', onScroll);
-    const grew = mainContainer.scrollHeight - mainContainer.clientHeight !== range;
-    if (settled && grew && !latestJump) scrollToPercent(percent);
-}
+async function restoreSavedPosition() {
+    let progress = READER.savedProgress;
+    if (!canRestoreBeforeLoad()) {
+        await pageLoaded;
+        progress = await Promise.race([loadSavedProgress(), openingSuperseded]);
+    }
+    if (latestJump || !isSavedHere(progress)) return;
 
-async function restoreAfterLoad() {
-    await pageLoaded;
-    const progress = await Promise.race([loadSavedProgress(), openingSuperseded]);
-    // Don't scroll away from a note being edited. Nothing is saved in the meantime.
+    // Notes make the chapter longer, so its percentages mean nothing without them. And
+    // don't scroll away from one being edited. Nothing is saved in the meantime.
+    if (READER.hasNotes) await Promise.race([highlightsReady, openingSuperseded]);
     await editorClosed();
-    if (!latestJump && isSavedHere(progress)) scrollToPercent(progress.scroll_percent);
+    if (!latestJump) scrollToPercent(progress.scroll_percent);
 }
 
 // Only restore if we're on the same chapter that was saved
@@ -2041,12 +2024,10 @@ function isSavedHere(progress) {
 }
 
 async function restoreScrollPosition(linkJump) {
-    if (linkJump) await openLink(linkJump);
-    else if (!canRestoreBeforeLoad()) await restoreAfterLoad();
-    else if (isSavedHere(READER.savedProgress)) await restoreBeforeLoad(READER.savedProgress.scroll_percent);
-
+    await (linkJump ? openLink(linkJump) : restoreSavedPosition());
     await pageLoaded;
-    if (linkJump || latestJump) {
+    // Wait for a jump to land. A reader scrolling by hand is already where they want to be.
+    if (latestJump ? latestJump.kind !== 'scroll' : linkJump) {
         await anchorJump; // repeats an anchor jump made before the images were in
         await scrollSettled();
     }
