@@ -5,6 +5,18 @@ const pageLoaded = document.readyState === 'complete'
     ? Promise.resolve()
     : new Promise(resolve => window.addEventListener('load', resolve, { once: true }));
 
+// The latest spot the reader asked to see since the page opened (TOC entry, search
+// result, read-aloud), or null. Once set, work left over from opening may not scroll.
+let latestJump = null;
+let supersedeOpening;
+const openingSuperseded = new Promise(resolve => { supersedeOpening = resolve; });
+
+// `started` may be a promise for when the jump begins to scroll.
+function startReaderJump(kind, started) {
+    latestJump = { kind };
+    supersedeOpening(started);
+}
+
 // Highlight state
 let currentSelection = null;
 let currentHighlightId = null;
@@ -27,8 +39,7 @@ function findAndGo(filename) {
     if (idx === READER.chapterIndex && anchor) {
         if (window.innerWidth <= 768) closeSidebar();
         if (window.location.hash === '#' + anchor) {
-            scrollToAnchor();
-            updateActiveTOCItem();
+            jumpToAnchor();
         } else {
             window.location.hash = anchor;
         }
@@ -48,6 +59,13 @@ function findAndGo(filename) {
         window.location.href = url;
     } else {
     }
+}
+
+// Go to the URL's anchor on the reader's request.
+function jumpToAnchor() {
+    const started = scrollToAnchor();
+    if (document.getElementById(window.location.hash.substring(1))) startReaderJump('anchor', started);
+    updateActiveTOCItem();
 }
 
 // Resolves once the scroll has started.
@@ -243,16 +261,13 @@ updateActiveTOCItem();
 // Call scrollToAnchor when the page loads. Without an anchor the scroll-spy may
 // already be tracking the restored position, so leave the TOC to it.
 const anchorJump = pageLoaded.then(() => {
-    if (!window.location.hash) return;
+    if (!window.location.hash || (latestJump && latestJump.kind !== 'anchor')) return;
     updateActiveTOCItem();
     return scrollToAnchor();
 });
 
 // Also call scrollToAnchor when navigating within the same page (hash changes)
-window.addEventListener('hashchange', () => {
-    scrollToAnchor();
-    updateActiveTOCItem();
-});
+window.addEventListener('hashchange', jumpToAnchor);
 
 // ── Preserve scroll position across orientation changes / resizes ──
 // Position as a ratio (resilient to layout changes); null until something scrolls,
@@ -1812,7 +1827,9 @@ document.addEventListener('touchend', handleOutsideInteraction);
 // The chapter is already parsed here, so don't wait for images to show highlights.
 const highlightsReady = loadHighlights();
 // Jumping to one does wait: images above it would shift the target.
-const highlightJump = Promise.all([highlightsReady, pageLoaded]).then(scrollToHighlightFromHash);
+const highlightJump = Promise.all([highlightsReady, pageLoaded]).then(() => {
+    if (!latestJump) scrollToHighlightFromHash();
+});
 
 // ===== READING PROGRESS TRACKING =====
 const totalChapters = READER.totalChapters;
@@ -1887,12 +1904,14 @@ function pausePinnedScroll() {
 
 // Call before scrolling to a spot the reader asked for. The layout may change before
 // the scroll gets going, so don't let that put the pinned position back, unless
-// nothing will move.
+// nothing will move. Returns whether something will.
 function releasePinToReach(top) {
     const mainContainer = document.getElementById('main');
     const range = mainContainer.scrollHeight - mainContainer.clientHeight;
     const target = Math.min(range, Math.max(0, top));
-    if (Math.abs(target - mainContainer.scrollTop) > 2) releasePinnedScroll();
+    const moves = Math.abs(target - mainContainer.scrollTop) > 2;
+    if (moves) releasePinnedScroll();
+    return moves;
 }
 
 function scrollReaderTo(top, behavior = 'smooth') {
@@ -2009,18 +2028,23 @@ async function restoreScrollPosition(linkJump) {
         await pageLoaded;
         // Neither a stalled request nor a bad link may block saving for good
         const jumpFailed = err => console.error('Failed to open the linked position:', err);
-        await Promise.race([linkJump.catch(jumpFailed), new Promise(resolve => setTimeout(resolve, 5000))]);
+        await Promise.race([
+            linkJump.catch(jumpFailed), openingSuperseded, new Promise(resolve => setTimeout(resolve, 5000))
+        ]);
+    } else {
+        const progress = await Promise.race([loadSavedProgress(), openingSuperseded]);
+        // Only restore if we're on the same chapter that was saved, and the reader
+        // hasn't gone elsewhere or started editing a note in the meantime
+        if (!latestJump && !activeInlineEditor &&
+            progress.chapter_index === chapterIndex && progress.scroll_percent > 0.01) {
+            pinScrollUntilSettled(progress.scroll_percent);
+        }
+        await pageLoaded;
+    }
+    if (linkJump || latestJump) {
+        await anchorJump; // repeats an anchor jump made before the images were in
         await scrollSettled();
-        scrollRestored = true;
-        return;
     }
-
-    const progress = await loadSavedProgress();
-    // Only restore if we're on the same chapter that was saved
-    if (progress.chapter_index === chapterIndex && progress.scroll_percent > 0.01) {
-        pinScrollUntilSettled(progress.scroll_percent);
-    }
-    await pageLoaded;
     scrollRestored = true;
 }
 
@@ -2276,25 +2300,29 @@ function markCurrentMatch() {
     return spans[0] || null;
 }
 
-function scrollToCurrentMatch() {
+function scrollToCurrentMatch(opening = false) {
     const match = markCurrentMatch();
     if (!match) return;
 
     const main = document.getElementById('main');
     const rect = match.getBoundingClientRect();
-    if (!useHighlightAPI) {
-        // Native, so it also scrolls code listings and tables the match is inside
-        releasePinToReach(main.scrollTop + rect.top - (main.clientHeight - rect.height) / 2);
-        match.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        return;
+    let top;
+    if (useHighlightAPI) {
+        // Land the match in the visible area below the search bar/results panel, not under it.
+        const panel = document.getElementById('searchResultsPanel');
+        const bar = document.getElementById('searchContainer');
+        const overlay = panel.classList.contains('show') ? panel : bar;
+        const occludedBottom = Math.max(0, overlay.getBoundingClientRect().bottom);
+        const visibleTop = Math.min(occludedBottom, main.clientHeight * 0.6);
+        top = main.scrollTop + rect.top - (visibleTop + (main.clientHeight - visibleTop) / 3);
+    } else {
+        top = main.scrollTop + rect.top - (main.clientHeight - rect.height) / 2;
     }
-    // Land the match in the visible area below the search bar/results panel, not under it.
-    const panel = document.getElementById('searchResultsPanel');
-    const bar = document.getElementById('searchContainer');
-    const overlay = panel.classList.contains('show') ? panel : bar;
-    const occludedBottom = Math.max(0, overlay.getBoundingClientRect().bottom);
-    const visibleTop = Math.min(occludedBottom, main.clientHeight * 0.6);
-    scrollReaderTo(main.scrollTop + rect.top - (visibleTop + (main.clientHeight - visibleTop) / 3));
+    if (releasePinToReach(top) && !opening) startReaderJump('search');
+
+    if (useHighlightAPI) main.scrollTo({ top, behavior: 'smooth' });
+    // Native, so it also scrolls code listings and tables the match is inside
+    else match.scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 
 // Wrapping saved highlights moves text that existing search matches point into.
@@ -2305,7 +2333,9 @@ function refreshSearchMatches() {
 }
 
 // ---- Cross-chapter search via server ----
-async function performSearch(query) {
+// `opening`: for the page's own URL rather than a request made on the page.
+async function performSearch(query, opening = false) {
+    const jumpBefore = latestJump;
     clearInChapterHighlights();
     searchRanges = [];
     searchCurrentIndex = -1;
@@ -2360,8 +2390,8 @@ async function performSearch(query) {
             searchCurrentIndex = firstLocal >= 0 ? firstLocal : 0;
             updateSearchUI();
             highlightActiveResult();
-            if (flatResults[searchCurrentIndex].chapterIndex === chapterIndex) {
-                scrollToCurrentMatch();
+            if (flatResults[searchCurrentIndex].chapterIndex === chapterIndex && latestJump === jumpBefore) {
+                scrollToCurrentMatch(opening);
             }
         } else {
             updateSearchUI();
@@ -2487,13 +2517,13 @@ async function restoreSearch() {
         document.getElementById('searchInput').value = query;
         // Small delay to let chapter content render
         await new Promise(resolve => setTimeout(resolve, 200));
-        await performSearch(query);
+        await performSearch(query, true);
         const si = parseInt(params.get('si'));
-        if (!isNaN(si) && si < flatResults.length) {
+        if (!isNaN(si) && si < flatResults.length && !latestJump) {
             searchCurrentIndex = si;
             updateSearchUI();
             highlightActiveResult();
-            scrollToCurrentMatch();
+            scrollToCurrentMatch(true);
         }
     }
 }

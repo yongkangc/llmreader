@@ -15,7 +15,8 @@ FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "fin
              "setupTocScrollSpy", "releasePinnedScroll", "collectSearchRuns", "highlightInChapter",
              "clearInChapterHighlights", "markCurrentMatch", "refreshSearchMatches",
              "scrollReaderTo", "pausePinnedScroll", "openInlineEditor", "handleReadingKeys",
-             "lowercaseWithOffsets", "releasePinToReach", "scrollToCurrentMatch"]
+             "lowercaseWithOffsets", "releasePinToReach", "scrollToCurrentMatch",
+             "startReaderJump", "jumpToAnchor", "scrollToAnchor", "performSearch"]
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
 
@@ -78,7 +79,8 @@ FAKE_PROGRESS_PAGE = """
 const READER = { root: '', savedProgress: { chapter_index: 0, scroll_percent: 0.2 } }, bookId = 'b', chapterIndex = 0, totalChapters = 1;
 let scrollRestored = true, pinnedPercent = null, lastSavedProgress = null, inFlightSave = null;
 let position = 0.1, beaconAccepts = true, pinnedLayout = null, releasePin = null, pinPaused = false;
-let activeInlineEditor = null;
+let activeInlineEditor = null, latestJump = null, supersedeOpening;
+const openingSuperseded = new Promise(resolve => { supersedeOpening = resolve; });
 const sent = [], requests = [];
 console.error = () => {};
 const getScrollPercent = () => position ?? main.scrollTop / (main.scrollHeight - main.clientHeight);
@@ -239,6 +241,7 @@ let load, land;
 const pageLoaded = new Promise(resolve => { load = async () => { resolve(); await settled(); }; });
 const linkJump = new Promise(resolve => { land = async () => { resolve(); await settled(); }; });
 const highlightsReady = Promise.resolve();
+const anchorJump = pageLoaded;
 """
 
 
@@ -628,3 +631,61 @@ def test_search_without_the_highlight_api_scrolls_natively():
         });
         scrollToCurrentMatch()"""
     assert open_chapter(steps, "[calls, pinnedPercent]") == [[{"behavior": "smooth", "block": "center"}], None]
+
+
+# The reader picks the TOC entry of a section 600px down, at the URL's hash.
+PICK_SECTION = """window.location.hash = '#section';
+    globalThis.updateActiveTOCItem = () => {};
+    main.getBoundingClientRect = () => ({ top: 0 });
+    const section = { style: {}, getBoundingClientRect: () => ({ top: 620 - main.scrollTop }) };
+    document.getElementById = id => id === 'missing' ? null : id === 'section' ? section : main;
+    const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+    jumpToAnchor()"""
+LAND = "await wait(120); animate(); emit('scrollend'); await settled()"
+
+
+def test_picking_a_section_beats_a_late_position_response():
+    steps = f"""navigationType = 'reload'; restoreScrollPosition(null); await settled(); {PICK_SECTION};
+        await load(); {LAND}; await respond(0, true, false, {{ chapter_index: 0, scroll_percent: 0.2 }})"""
+    assert open_chapter(steps, "[main.scrollTop, pinnedPercent]") == [600, None]
+
+
+def test_picking_a_section_allows_saving_without_the_position_response():
+    steps = f"""navigationType = 'reload'; restoreScrollPosition(null); await load(); {PICK_SECTION};
+        saveProgress(true); {LAND}; saveProgress(true)"""
+    assert open_chapter(steps, "sent") == [["read"], ["beacon", 0.6]]
+
+
+@pytest.mark.parametrize("hash_", ["#highlight-x", "#section"])
+def test_picking_a_section_supersedes_a_stalled_link(hash_):
+    steps = f"""window.location.hash = '{hash_}'; restoreScrollPosition(new Promise(() => {{}})); await load();
+        {PICK_SECTION}; saveProgress(true); {LAND}; saveProgress(true)"""
+    assert open_chapter(steps, "sent") == [["beacon", 0.6]]
+
+
+def test_picking_a_section_that_does_not_exist_keeps_the_restore():
+    steps = f"""navigationType = 'reload'; restoreScrollPosition(null); await load();
+        {PICK_SECTION.replace("'#section'", "'#missing'")};
+        await respond(0, true, false, {{ chapter_index: 0, scroll_percent: 0.2 }})"""
+    assert open_chapter(steps, "main.scrollTop") == 200
+
+
+def test_a_note_being_edited_is_not_moved_by_a_late_position():
+    steps = """navigationType = 'reload'; restoreScrollPosition(null); await load(); activeInlineEditor = {};
+        await respond(0, true, false, { chapter_index: 0, scroll_percent: 0.2 })"""
+    assert open_chapter(steps, "main.scrollTop") == 0
+
+
+@pytest.mark.parametrize("jump, expected", [("", ["scrolled"]), ("startReaderJump('anchor')", [])])
+def test_late_search_results_do_not_undo_a_newer_jump(jump, expected):
+    steps = f"""
+        const element = {{ classList: {{ add() {{}}, remove() {{}} }} }};
+        Object.assign(globalThis, {{
+            document: {{ getElementById: () => element }}, searchAbortController: null, searchCurrentIndex: -1,
+            searchRanges: [], flatResults: [], crossChapterResults: null, scrolls: [],
+            clearInChapterHighlights() {{}}, highlightInChapter() {{}}, renderResultsPanel() {{}},
+            updateSearchUI() {{}}, highlightActiveResult() {{}}, scrollToCurrentMatch() {{ scrolls.push('scrolled'); }},
+        }});
+        performSearch('word'); {jump};
+        await respond(0, true, false, {{ results: [{{ chapter_index: 0, matches: [{{}}] }}] }})"""
+    assert run_js(f"(async () => {{ {steps}; return scrolls; }})()") == expected

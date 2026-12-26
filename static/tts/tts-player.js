@@ -622,7 +622,8 @@ const TtsPlayer = {
         // Scroll so element is ~30% from top
         const targetScroll = main.scrollTop + rect.top - mainRect.top - (mainRect.height * 0.3);
 
-        scrollReaderTo(targetScroll); // reader-page.js
+        startReaderJump('tts'); // reader-page.js, like scrollReaderTo
+        scrollReaderTo(targetScroll);
     },
 
     // ===== Click-to-Play =====
