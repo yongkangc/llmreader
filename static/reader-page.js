@@ -2036,13 +2036,18 @@ function waitUntilScrollable() {
 
 async function restoreScrollPosition() {
     await pageLoaded;
+    const hiddenBefore = timesHidden;
     const progress = linksToSpot() ? null : await loadSavedProgress();
     if (isSavedHere(progress)) {
         // Notes make the chapter longer. They usually arrive about now, but may be late.
         await Promise.race([highlightsReady, new Promise(resolve => setTimeout(resolve, 100))]);
         // Without them the chapter may even fit the window, which would be saved as 0%
         const hasScrolled = notesPending && chapterFitsWindow() && await waitUntilScrollable();
-        if (!hasScrolled && !linksToSpot()) scrollToPercent(progress.scroll_percent);
+        if (!hasScrolled && !linksToSpot()) {
+            scrollToPercent(progress.scroll_percent);
+            // Another tab may have saved since, so don't send this back unless the reader moves
+            if (timesHidden !== hiddenBefore || document.visibilityState === 'hidden') lastSavedProgress = progressPayload();
+        }
     }
     scrollRestored = true;
 }
@@ -2059,13 +2064,16 @@ function progressPayload() {
 // pagehide + visibilitychange, otherwise post duplicates).
 let lastSavedProgress = null; // accepted by the server or handed to a beacon
 let inFlightSave = null;
+let timesHidden = 0;
 
 function saveProgress(finalSave = false) {
     if (!scrollRestored) return;
+    // The position was sent when the page was hidden; the reader may be further in another tab.
+    if (!finalSave && document.visibilityState === 'hidden') return;
     // This would mark the book completed for good, but maybe its end only looks reached. A page
     // that is being left can't wait to find out.
     if (!finalSave && notesPending && overallPercentFor(getScrollPercent()) >= 100) {
-        highlightsReady.then(() => saveProgress());
+        highlightsReady.then(delayedSave());
         return;
     }
     const url = `${READER.root}/api/books/${bookId}/progress`;
@@ -2107,19 +2115,33 @@ function saveProgress(finalSave = false) {
     });
 }
 
+// A save for later, called off when the page is hidden: that sends the position itself, and
+// another tab may have saved a newer one by the time the reader is back.
+function delayedSave() {
+    const hiddenBefore = timesHidden;
+    return () => { if (timesHidden === hiddenBefore) saveProgress(); };
+}
+
 // Debounce scroll saves
 let progressTimeout = null;
 document.getElementById('main').addEventListener('scroll', () => {
     requestProgressUpdate();
     if (progressTimeout) clearTimeout(progressTimeout);
-    progressTimeout = setTimeout(saveProgress, 1000);
+    progressTimeout = setTimeout(delayedSave(), 1000);
 }, { passive: true });
 
 // Persist during lifecycle transitions where beforeunload is unreliable.
-window.addEventListener('pagehide', () => saveProgress(true));
-document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') saveProgress(true);
-});
+// Only the first counts: a tab closed in the background has nothing new to say.
+function saveLeftPage() {
+    if (document.visibilityState !== 'hidden') saveProgress(true);
+}
+function saveHiddenPage() {
+    if (document.visibilityState !== 'hidden') return;
+    timesHidden++;
+    saveProgress(true);
+}
+window.addEventListener('pagehide', saveLeftPage);
+document.addEventListener('visibilitychange', saveHiddenPage);
 updateReadingProgress();
 
 // Coming back from the back/forward cache reopens this chapter without a load. Another
@@ -2534,7 +2556,7 @@ restoreSearch();
 // ===== OPEN AT THE RIGHT POSITION =====
 // Record the opened chapter once its position is restored, so it is never saved as 0%.
 function saveOpenedChapter() {
-    setTimeout(saveProgress, 200);
-    setTimeout(saveProgress, 2000); // again if that failed; otherwise it sends nothing
+    setTimeout(delayedSave(), 200);
+    setTimeout(delayedSave(), 2000); // again if that failed; otherwise it sends nothing
 }
 restoreScrollPosition().then(saveOpenedChapter);

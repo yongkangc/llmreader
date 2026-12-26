@@ -9,7 +9,7 @@ import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "static" / "reader-page.js"
 FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "findActiveSection",
-             "progressPayload", "saveProgress", "saveOpenedChapter", "getRangeOffsets", "createRangeFromOffsets", "getTextNodesInRange", "applyFontSettings", "saveReopenedPage", "scrollToPercent",
+             "progressPayload", "saveProgress", "delayedSave", "saveLeftPage", "saveHiddenPage", "saveOpenedChapter", "getRangeOffsets", "createRangeFromOffsets", "getTextNodesInRange", "applyFontSettings", "saveReopenedPage", "scrollToPercent",
              "loadSavedProgress", "isSavedHere",
              "overallPercentFor", "linksToSpot", "chapterFitsWindow", "waitUntilScrollable", "restoreScrollPosition",
              "trackScrollRatio", "keepPositionOnResize",
@@ -81,11 +81,14 @@ function restore(paragraphs, highlights) {
 FAKE_PROGRESS_PAGE = """
 const READER = { root: '', chapterIndex: 0 }, bookId = 'b', chapterIndex = 0;
 let totalChapters = 1;
-let scrollRestored = true, lastSavedProgress = null, inFlightSave = null;
+let scrollRestored = true, lastSavedProgress = null, inFlightSave = null, timesHidden = 0;
 let position = 0.1, beaconAccepts = true;
 const UNCACHED = { cache: 'no-store' };
 let LIVE_TOC_SECTIONS = 1, sectionOffsetsStale = true, activeInlineEditor = null, notesPending = false, highlightsReady = Promise.resolve();
 const sectionWeights = null;
+globalThis.document = { visibilityState: 'visible' };
+const hide = () => { document.visibilityState = 'hidden'; saveHiddenPage(); };
+const show = () => { document.visibilityState = 'visible'; saveHiddenPage(); };
 const sent = [], requests = [];
 console.error = () => {};
 const getScrollPercent = () => position ?? main.scrollTop / Math.max(1, main.scrollHeight - main.clientHeight);
@@ -198,6 +201,13 @@ def test_scroll_spy_finds_section_at_position(position, expected):
     # Scrolling back while a newer position is being saved still needs a save.
     ("saveProgress(); await respond(0); position = 0.2; saveProgress(); position = 0.1; saveProgress()",
      [["fetch", 0.1], ["fetch", 0.2], ["fetch", 0.1]]),
+    # Hiding the page sends its position. After that another tab may have a newer one,
+    ("hide(); saveProgress(); position = 0.2; saveProgress(); saveLeftPage()", [["beacon", 0.1]]),
+    # until the reader is back.
+    ("hide(); show(); saveProgress(); position = 0.2; saveProgress()", [["beacon", 0.1], ["fetch", 0.2]]),
+    ("hide(); show(); position = 0.2; hide()", [["beacon", 0.1], ["beacon", 0.2]]),
+    ("saveLeftPage(); hide()", [["beacon", 0.1]]),  # following a link
+    ("document.visibilityState = 'hidden'; saveProgress(); saveLeftPage(); show(); hide()", [["beacon", 0.1]]),  # opened hidden
     # Never before the saved position is known.
     ("scrollRestored = false; saveProgress(true)", []),
 ])
@@ -216,6 +226,14 @@ def test_the_first_save_of_a_chapter_is_tried_again_if_it_fails(answer, expected
         globalThis.setTimeout = (f, ms) => ms ? timers[ms] = f : wait(f);
         saveOpenedChapter(); timers[200](); await {answer}; timers[2000]()"""
     assert run_js(f"(async () => {{ {steps}; return sent; }})()") == expected
+
+
+def test_hiding_the_page_calls_off_the_saves_after_opening():
+    # Late notes can change the percentage though the reader hasn't moved.
+    steps = """const wait = setTimeout, timers = {};
+        globalThis.setTimeout = (f, ms) => ms ? timers[ms] = f : wait(f);
+        saveOpenedChapter(); timers[200](); hide(); position = 0.05; show(); timers[2000]()"""
+    assert run_js(f"(async () => {{ {steps}; return sent; }})()") == [["fetch", 0.1], ["beacon", 0.1]]
 
 
 @pytest.mark.parametrize("persisted, expected", [
@@ -253,7 +271,7 @@ const animate = () => {
 };
 const scrollBy = delta => { main.scrollTop += delta; emit('scroll'); };
 const growTo = height => { main.scrollHeight = height; };
-const document = { getElementById: () => main };
+const document = { getElementById: () => main, visibilityState: 'visible' };
 const window = {
     location: { hash: '', search: '', href: 'https://host/x/read/b%20k/0?search=a#s' },
     addEventListener: (type, f) => main.addEventListener(type, f), removeEventListener: (type, f) => main.removeEventListener(type, f),
@@ -379,6 +397,22 @@ def test_the_end_of_a_book_is_not_saved_before_its_notes_are_shown():
 def test_leaving_the_end_of_a_book_before_its_notes_are_shown_saves_it():
     # There is no later chance to.
     assert open_chapter(f"{LATE_NOTES}; saveProgress(true)", "sent") == [["beacon", 1]]
+
+
+@pytest.mark.parametrize("steps", ["hide(); await showNotes()", "hide(); await showNotes(); show(); await settled()",
+                                   "hide(); show(); await showNotes()"])
+def test_hiding_the_page_cancels_the_save_waiting_for_notes(steps):
+    # Another tab may have saved since.
+    assert open_chapter(f"{LATE_NOTES}; {steps}", "sent") == [["beacon", 1]]
+
+
+@pytest.mark.parametrize("steps", ["hide(); await showNotes()", "hide(); show(); await showNotes()"])
+def test_a_position_restored_late_is_not_sent_back_once_the_page_was_hidden(steps):
+    steps = f"""{LATE_NOTES.split('scrollRestored = true')[0]} growTo(100);
+        restoreScrollPosition(); await load(); await respond(0, true, false, {{ chapter_index: 0, scroll_percent: 0.7 }});
+        await wait(120); {steps}; saveProgress(); saveLeftPage(); show(); saveProgress(); hide(); show()"""
+    assert open_chapter(steps, "[main.scrollTop, sent]") == [1400, [["read"]]]
+    assert open_chapter(f"{steps}; scrollBy(100); saveProgress()", "sent") == [["read"], ["fetch", 0.75]]
 
 
 def test_other_positions_are_saved_while_notes_are_pending():
