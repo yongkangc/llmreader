@@ -256,36 +256,35 @@ window.addEventListener('hashchange', () => {
 });
 
 // ── Preserve scroll position across orientation changes / resizes ──
-(function() {
+// Position as a ratio (resilient to layout changes); null until something scrolls,
+// when there is no position to put back.
+let scrollRatio = null;
+let resizing = false;
+
+function trackScrollRatio() {
+    if (resizing) return;
     const main = document.getElementById('main');
-    if (!main) return;
-    let scrollRatio = 0;
-    let resizing = false;
+    const maxScroll = main.scrollHeight - main.clientHeight;
+    scrollRatio = maxScroll > 0 ? main.scrollTop / maxScroll : 0;
+}
 
-    // Track scroll position as a ratio (resilient to layout changes)
-    main.addEventListener('scroll', () => {
-        if (resizing) return;
-        const maxScroll = main.scrollHeight - main.clientHeight;
-        scrollRatio = maxScroll > 0 ? main.scrollTop / maxScroll : 0;
-    }, { passive: true });
-
-    // On resize/orientation change, restore position after layout settles
-    function onLayoutChange() {
-        resizing = true;
+// On resize/orientation change, restore position after layout settles
+function keepPositionOnResize() {
+    resizing = true;
+    requestAnimationFrame(() => {
         requestAnimationFrame(() => {
-            requestAnimationFrame(() => {
-                const maxScroll = main.scrollHeight - main.clientHeight;
-                if (maxScroll > 0) {
-                    main.scrollTop = scrollRatio * maxScroll;
-                }
-                resizing = false;
-            });
+            resizing = false;
+            if (scrollRatio === null) return;
+            const main = document.getElementById('main');
+            // Instantly: a second resize during a smooth scroll would keep a halfway position.
+            main.scrollTo({ top: scrollRatio * (main.scrollHeight - main.clientHeight), behavior: 'instant' });
         });
-    }
+    });
+}
 
-    window.addEventListener('resize', onLayoutChange);
-    screen.orientation?.addEventListener('change', onLayoutChange);
-})();
+document.getElementById('main').addEventListener('scroll', trackScrollRatio, { passive: true });
+window.addEventListener('resize', keepPositionOnResize);
+screen.orientation?.addEventListener('change', keepPositionOnResize);
 
 function copyChapter() {
     const content = document.getElementById('chapterContent');
@@ -1817,7 +1816,7 @@ document.addEventListener('touchend', handleOutsideInteraction);
 // The chapter is already parsed here, so don't wait for images to show highlights.
 const highlightsReady = loadHighlights();
 // Jumping to one does wait: images above it would shift the target.
-Promise.all([highlightsReady, pageLoaded]).then(scrollToHighlightFromHash);
+const highlightJump = Promise.all([highlightsReady, pageLoaded]).then(scrollToHighlightFromHash);
 
 // ===== READING PROGRESS TRACKING =====
 const totalChapters = READER.totalChapters;
@@ -1867,74 +1866,95 @@ function requestProgressUpdate() {
     });
 }
 
-// Restore scroll position when returning to a chapter
+// Restore scroll position when returning to a chapter. Until this is true the
+// current position isn't the reader's, so nothing may be saved.
 let scrollRestored = false;
 // Saved position to hold while images and notes are still changing the chapter's
-// height; null once the reader takes over or the layout is final.
+// height; null once something else scrolls or the layout is final.
 let pinnedPercent = null;
+let pinnedLayout = null; // where the last pinned scroll landed, and in what scroll range
 
 function applyPinnedScroll() {
     if (pinnedPercent === null) return;
     const mainContainer = document.getElementById('main');
-    mainContainer.scrollTo({
-        top: pinnedPercent * (mainContainer.scrollHeight - mainContainer.clientHeight),
-        behavior: 'instant'
-    });
+    const range = mainContainer.scrollHeight - mainContainer.clientHeight;
+    mainContainer.scrollTo({ top: pinnedPercent * range, behavior: 'instant' });
+    pinnedLayout = { top: mainContainer.scrollTop, range };
+    scrollRatio = pinnedPercent; // a resize may come before the scroll event
     updateReadingProgress();
 }
 
 function pinScrollUntilSettled(percent) {
-    const releaseEvents = ['wheel', 'pointerdown', 'keydown', 'hashchange'];
+    const mainContainer = document.getElementById('main');
     const observer = new ResizeObserver(applyPinnedScroll);
     const release = () => {
         pinnedPercent = null;
         observer.disconnect();
-        releaseEvents.forEach(type => window.removeEventListener(type, release, true));
+        mainContainer.removeEventListener('scroll', onScroll);
+    };
+    // Taps and key presses alone don't give up the position. Any scroll we didn't
+    // make does, whether by touch, wheel, keyboard, TOC, search or read-aloud.
+    const onScroll = () => {
+        const range = mainContainer.scrollHeight - mainContainer.clientHeight;
+        if (range !== pinnedLayout.range) applyPinnedScroll(); // the layout moved, not the reader
+        else if (Math.abs(mainContainer.scrollTop - pinnedLayout.top) > 2) release();
     };
 
     pinnedPercent = percent;
     applyPinnedScroll();
-    observer.observe(document.getElementById('main'));
+    observer.observe(mainContainer);
     observer.observe(document.getElementById('chapterContent'));
-    releaseEvents.forEach(type => window.addEventListener(type, release, { capture: true, passive: true }));
+    mainContainer.addEventListener('scroll', onScroll, { passive: true });
     Promise.all([highlightsReady, pageLoaded]).then(() => {
         applyPinnedScroll();
         release();
     });
 }
 
-// The position rendered into the page is current for a fresh navigation. Back/forward
-// and restored tabs may reuse old HTML, so those ask the server.
+// The position rendered into the page is current for an ordinary navigation. A
+// reload can be rendered before the outgoing page's last save arrives, and
+// back/forward or restored tabs may reuse old HTML, so those ask the server.
 async function loadSavedProgress() {
     const navigation = performance.getEntriesByType('navigation')[0];
-    const isFresh = navigation && ['navigate', 'reload'].includes(navigation.type) && !document.wasDiscarded;
-    if (isFresh && READER.savedProgress) return READER.savedProgress;
-    const response = await fetch(`${READER.root}/api/books/${bookId}/progress`);
-    return response.json();
+    if (navigation?.type === 'navigate' && !document.wasDiscarded) return READER.savedProgress;
+    try {
+        const response = await fetch(`${READER.root}/api/books/${bookId}/progress`);
+        if (response.ok) return await response.json();
+    } catch (err) {
+        console.error('Failed to load reading progress:', err);
+    }
+    return READER.savedProgress;
 }
 
-async function restoreScrollPosition() {
-    // Don't restore if the URL targets a specific spot: a TOC/highlight anchor or a search hit
+// Resolves when the smooth scroll of a jump has landed (or there was nothing to scroll).
+function scrollSettled() {
+    return new Promise(resolve => {
+        document.getElementById('main').addEventListener('scrollend', resolve, { once: true });
+        setTimeout(resolve, 1500);
+    });
+}
+
+// `linkJump` settles once the page has started scrolling to the spot its URL targets.
+async function restoreScrollPosition(linkJump) {
+    // A TOC/highlight anchor or search hit overrides the saved position
     if (window.location.hash || new URLSearchParams(window.location.search).has('search')) {
+        await pageLoaded;
+        // Don't let a stalled request block saving for good
+        await Promise.race([linkJump, new Promise(resolve => setTimeout(resolve, 5000))]);
+        await scrollSettled();
         scrollRestored = true;
         return;
     }
 
-    try {
-        const progress = await loadSavedProgress();
-        // Only restore if we're on the same chapter that was saved, and the reader
-        // hasn't already started scrolling while a slow request was in flight.
-        const hasScrolled = document.getElementById('main').scrollTop > 0;
-        if (progress.chapter_index === chapterIndex && progress.scroll_percent > 0.01 && !hasScrolled) {
-            pinScrollUntilSettled(progress.scroll_percent);
-        }
-    } catch (err) {
-        console.error('Failed to restore scroll position:', err);
+    const progress = await loadSavedProgress();
+    // Only restore if we're on the same chapter that was saved, and the reader
+    // hasn't already started scrolling while a slow request was in flight.
+    const hasScrolled = document.getElementById('main').scrollTop > 0;
+    if (progress.chapter_index === chapterIndex && progress.scroll_percent > 0.01 && !hasScrolled) {
+        pinScrollUntilSettled(progress.scroll_percent);
     }
     scrollRestored = true;
 }
-
-const positionRestored = restoreScrollPosition();
 
 function progressPayload() {
     return JSON.stringify({
@@ -2005,8 +2025,15 @@ document.addEventListener('visibilitychange', () => {
 });
 updateReadingProgress();
 
-// Record the opened chapter once its position is restored, so it is never saved as 0%.
-Promise.all([positionRestored, pageLoaded]).then(() => setTimeout(saveProgress, 200));
+// Coming back from the back/forward cache reopens this chapter without a load. Another
+// page may have saved since, so what we last sent no longer says what the server holds.
+function saveReopenedPage(event) {
+    if (!event.persisted) return;
+    lastSavedProgress = null;
+    inFlightSave = null;
+    saveProgress();
+}
+window.addEventListener('pageshow', saveReopenedPage);
 
 // ===== CHAPTER SEARCH (CSS Highlight API + cross-chapter) =====
 const useHighlightAPI = typeof CSS !== 'undefined' && CSS.highlights;
@@ -2328,21 +2355,26 @@ document.addEventListener('keydown', (e) => {
 });
 
 // Restore search state when navigating between chapters
-(function restoreSearch() {
+async function restoreSearch() {
     const params = new URLSearchParams(window.location.search);
     const query = params.get('search');
     if (query) {
         document.getElementById('searchContainer').classList.add('show');
         document.getElementById('searchInput').value = query;
         // Small delay to let chapter content render
-        setTimeout(() => performSearch(query).then(() => {
-            const si = parseInt(params.get('si'));
-            if (!isNaN(si) && si < flatResults.length) {
-                searchCurrentIndex = si;
-                updateSearchUI();
-                highlightActiveResult();
-                scrollToCurrentMatch();
-            }
-        }), 200);
+        await new Promise(resolve => setTimeout(resolve, 200));
+        await performSearch(query);
+        const si = parseInt(params.get('si'));
+        if (!isNaN(si) && si < flatResults.length) {
+            searchCurrentIndex = si;
+            updateSearchUI();
+            highlightActiveResult();
+            scrollToCurrentMatch();
+        }
     }
-})();
+}
+
+// ===== OPEN AT THE RIGHT POSITION =====
+const linkJump = Promise.all([highlightJump, restoreSearch()]);
+// Record the opened chapter once its position is restored, so it is never saved as 0%.
+Promise.all([restoreScrollPosition(linkJump), pageLoaded]).then(() => setTimeout(saveProgress, 200));
