@@ -10,7 +10,7 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[1] / "static" / "reader-page.js"
 FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "findActiveSection",
              "progressPayload", "saveProgress", "saveReopenedPage", "scrollToPercent",
-             "canRestoreBeforeLoad", "loadSavedProgress", "scrollSettled", "openLink", "isSavedHere",
+             "canRestoreBeforeLoad", "loadSavedProgress", "scrollSettled", "yieldToScrolling", "openLink", "isSavedHere",
              "editorClosed", "restoreSavedPosition", "restoreScrollPosition",
              "trackScrollRatio", "keepPositionOnResize", "cameFromOutsideBook", "findLinkJump",
              "setupTocScrollSpy", "collectSearchRuns", "highlightInChapter",
@@ -309,6 +309,20 @@ def test_the_position_waits_for_late_notes(while_waiting):
 
 def test_notes_that_arrive_early_restore_the_position_before_load():
     assert open_chapter(f"{WITHOUT_NOTES}; {NOTES_ARRIVE}", "[main.scrollTop, sent]") == [400, []]
+
+
+@pytest.mark.parametrize("early", [True, False])
+def test_scrolling_while_waiting_for_notes_wins(early):
+    steps = "scrollBy(300); await load()" if early else "await load(); scrollBy(300)"
+    steps = f"{WITHOUT_NOTES.replace('100', '1100')}; {steps}; await settled(); saveProgress(true)"
+    assert open_chapter(steps, "sent") == [["beacon", 0.3]]
+    assert open_chapter(f"{steps}; {NOTES_ARRIVE}", "main.scrollTop") == 300
+
+
+def test_scrolling_on_reload_while_waiting_for_notes_wins():
+    steps = f"""navigationType = 'reload'; {WITHOUT_NOTES.replace('100', '1100')}; await load(); await {POSITION};
+        scrollBy(300); await settled(); saveProgress(true); {NOTES_ARRIVE}"""
+    assert open_chapter(steps, "[main.scrollTop, sent[1]]") == [300, ["beacon", 0.3]]
 
 
 def test_a_jump_while_waiting_for_notes_wins():

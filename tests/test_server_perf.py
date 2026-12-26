@@ -178,6 +178,33 @@ def test_reader_page_tells_whether_the_chapter_has_notes(library):
     assert "hasNotes: false" in client.get("/read/n_data/1").text
 
 
+@pytest.mark.parametrize("stored, text", [
+    (123, "123"), (1.5, "1.5"), (None, ""), (True, ""), (["a"], ""), ({"a": 1}, ""), ("mine", "mine"),
+])
+def test_malformed_notes_already_stored_stay_readable(library, stored, text):
+    client, tmp = library
+    make_book(tmp / "m_data", ["one"])
+    server.save_highlights({"m_data": {"highlights": [{"id": "1", "chapter_index": 0, "text": "one", "note": stored}]}})
+    page = client.get("/read/m_data/0")
+    assert page.status_code == 200
+    assert f"hasNotes: {'true' if text else 'false'}" in page.text
+    assert client.get("/api/books/m_data/highlights").json()["highlights"][0]["note"] == text
+    assert (f"Note: {text}\n" in server.export_to_obsidian_markdown()) is bool(text)
+
+
+def test_notes_are_validated_when_written(library):
+    client, tmp = library
+    make_book(tmp / "w_data", ["one"])
+    url = "/api/books/w_data/highlights"
+    created = client.post(url, json={"text": "one", "note": "mine"}).json()["highlight"]
+    for bad in [123, True, ["a"], {"a": 1}]:
+        assert client.post(url, json={"text": "one", "note": bad}).status_code == 400
+        assert client.put(f"/api/highlights/{created['id']}", json={"note": bad, "tags": ["x"]}).status_code == 400
+    assert client.get(url).json()["highlights"] == [created]
+    # null clears a note
+    assert client.put(f"/api/highlights/{created['id']}", json={"note": None}).json()["highlight"]["note"] == ""
+
+
 def test_sized_images_are_lazy_loaded_unsized_are_not():
     html = '<img src="a" width="1" height="2"><img src="b"><img loading="eager" width="1" height="1" src="c">'
     out = server.lazy_load_sized_images(html)

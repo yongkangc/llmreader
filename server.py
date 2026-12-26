@@ -483,10 +483,24 @@ def normalize_highlight_tags(tags_input: Any) -> List[str]:
     return normalized
 
 
+def normalize_highlight_note(note: Any) -> str:
+    """Text of a stored note. Records written before notes were validated may hold anything."""
+    if isinstance(note, (int, float)) and not isinstance(note, bool):
+        return str(note)
+    return note if isinstance(note, str) else ""
+
+
+def parse_highlight_note(note: Any) -> str:
+    """Note text from a request payload; null clears it."""
+    if note is not None and not isinstance(note, str):
+        raise HTTPException(status_code=400, detail="note must be a string")
+    return note or ""
+
+
 def hydrate_highlight_record(highlight: Dict[str, Any]) -> Dict[str, Any]:
     """Ensure highlight records include backward-compatible defaults."""
     hydrated = dict(highlight)
-    hydrated["note"] = hydrated.get("note", "")
+    hydrated["note"] = normalize_highlight_note(hydrated.get("note"))
     hydrated["color"] = hydrated.get("color", "yellow")
     hydrated["tags"] = normalize_highlight_tags(hydrated.get("tags", []))
     return hydrated
@@ -966,7 +980,7 @@ async def read_chapter(request: Request, book_id: str, chapter_ref: str):
             "scroll_percent": progress.get("scroll_percent", 0),
         },
         "has_notes": any(
-            h.get("chapter_index") == chapter_index and (h.get("note") or "").strip()
+            h.get("chapter_index") == chapter_index and normalize_highlight_note(h.get("note")).strip()
             for h in read_book_highlights(book_id)
         ),
     }, headers={"Cache-Control": "private, no-cache"})  # it embeds the reading position
@@ -1417,7 +1431,7 @@ async def create_highlight(book_id: str, request: Request):
             "start_offset": body.get("start_offset", 0),
             "end_offset": body.get("end_offset", 0),
             "timestamp": datetime.utcnow().isoformat() + "Z",
-            "note": body.get("note", ""),
+            "note": parse_highlight_note(body.get("note")),
             "color": body.get("color", "yellow"),
             "tags": normalize_highlight_tags(body.get("tags", [])),
         }
@@ -1437,6 +1451,8 @@ async def create_highlight(book_id: str, request: Request):
 
         return {"success": True, "highlight": hydrate_highlight_record(highlight)}
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to create highlight: {e}")
 
@@ -1468,7 +1484,7 @@ async def update_highlight(highlight_id: str, request: Request):
     try:
         # Update note
         if "note" in body:
-            highlights[book_id]["highlights"][idx]["note"] = body["note"]
+            highlights[book_id]["highlights"][idx]["note"] = parse_highlight_note(body["note"])
 
         # Update tags
         if "tags" in body:
@@ -1482,6 +1498,8 @@ async def update_highlight(highlight_id: str, request: Request):
             "highlight": hydrate_highlight_record(highlights[book_id]["highlights"][idx])
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to update highlight: {e}")
 

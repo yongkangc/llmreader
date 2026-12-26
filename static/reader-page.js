@@ -1977,19 +1977,25 @@ function findLinkJump({ search, highlight, anchor }) {
     return window.location.hash ? anchor : null;
 }
 
+// The reader scrolling before `pending` settles supersedes what is waiting for it. Not
+// while editing a note, which can nudge the page.
+function yieldToScrolling(pending) {
+    const mainContainer = document.getElementById('main');
+    const top = mainContainer.scrollTop;
+    const onScroll = () => {
+        const moved = Math.abs(mainContainer.scrollTop - top) > 2;
+        if (moved && !latestJump && !activeInlineEditor) startReaderJump('scroll');
+    };
+    mainContainer.addEventListener('scroll', onScroll, { passive: true });
+    pending.then(() => mainContainer.removeEventListener('scroll', onScroll));
+}
+
 // `linkJump` settles once the page has started scrolling to its target.
 async function openLink(linkJump) {
-    // The reader scrolling away first supersedes it. Not if there is an anchor, which the
-    // browser scrolls to by itself, nor while editing a note, which can nudge the page.
-    const mainContainer = document.getElementById('main');
-    const onScroll = () => {
-        if (!latestJump && !activeInlineEditor) startReaderJump('scroll');
-    };
+    const jumped = linkJump.catch(err => console.error('Failed to open the linked position:', err));
+    // The browser scrolls to an anchor by itself, so then scrolling says nothing
     const hasAnchor = /^#(?!highlight-)/.test(window.location.hash);
-    if (!hasAnchor) mainContainer.addEventListener('scroll', onScroll, { passive: true });
-    const jumped = linkJump
-        .catch(err => console.error('Failed to open the linked position:', err))
-        .then(() => mainContainer.removeEventListener('scroll', onScroll));
+    if (!hasAnchor) yieldToScrolling(jumped);
 
     // A stalled request may not block saving for good
     const timeout = pageLoaded.then(() => new Promise(resolve => setTimeout(resolve, 5000)));
@@ -2013,7 +2019,10 @@ async function restoreSavedPosition() {
 
     // Notes make the chapter longer, so its percentages mean nothing without them. And
     // don't scroll away from one being edited. Nothing is saved in the meantime.
-    if (READER.hasNotes) await Promise.race([highlightsReady, openingSuperseded]);
+    if (READER.hasNotes) {
+        yieldToScrolling(highlightsReady);
+        await Promise.race([highlightsReady, openingSuperseded]);
+    }
     await editorClosed();
     if (!latestJump) scrollToPercent(progress.scroll_percent);
 }
