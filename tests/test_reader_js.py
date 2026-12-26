@@ -14,7 +14,8 @@ FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "fin
              "trackScrollRatio", "keepPositionOnResize", "cameFromOutsideBook", "findLinkJump",
              "setupTocScrollSpy", "releasePinnedScroll", "collectSearchRuns", "highlightInChapter",
              "clearInChapterHighlights", "markCurrentMatch", "refreshSearchMatches",
-             "scrollReaderTo", "pausePinnedScroll", "openInlineEditor", "handleReadingKeys"]
+             "scrollReaderTo", "pausePinnedScroll", "openInlineEditor", "handleReadingKeys",
+             "lowercaseWithOffsets", "revealSideways", "scrollToCurrentMatch"]
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
 
@@ -203,11 +204,21 @@ scrollRestored = false;
 const listeners = {};
 const main = {
     scrollTop: 0, scrollHeight: 1100, clientHeight: 100,
-    scrollTo({ top }) { this.scrollTop = Math.max(0, Math.min(top, this.scrollHeight - this.clientHeight)); },
+    // Smooth scrolls only move in animate(), and any other scroll replaces them.
+    scrollTo({ top, behavior }) {
+        const target = Math.max(0, Math.min(top, this.scrollHeight - this.clientHeight));
+        this.animation = behavior === 'smooth' ? target : null;
+        if (behavior !== 'smooth') this.scrollTop = target;
+    },
     addEventListener(type, f) { (listeners[type] ??= []).push(f); },
     removeEventListener(type, f) { listeners[type] = listeners[type].filter(g => g !== f); },
 };
 const emit = type => (listeners[type] ?? []).slice().forEach(f => f());
+const animate = () => {
+    if (main.animation !== null) main.scrollTop = main.animation;
+    main.animation = null;
+    emit('scroll');
+};
 const scrollBy = delta => { main.scrollTop += delta; emit('scroll'); };
 const resizers = new Set();
 globalThis.ResizeObserver = class {
@@ -236,15 +247,15 @@ def open_chapter(steps: str, result: str):
 
 
 def test_ordinary_navigation_restores_without_a_request():
-    assert open_chapter("await restoreScrollPosition(null)", "[main.scrollTop, sent, scrollRestored]") \
-        == [200, [], True]
+    assert open_chapter("restoreScrollPosition(null); await settled()", "[main.scrollTop, sent, scrollRestored]") \
+        == [200, [], False]
 
 
 @pytest.mark.parametrize("referrer", [
     "https://host/x/", "https://host/x/highlights", "https://host/x/read/other/0", "https://host/x/read/b/0",
 ])
 def test_arriving_from_outside_the_book_needs_no_request(referrer):
-    steps = f"document.referrer = '{referrer}'; await restoreScrollPosition(null)"
+    steps = f"document.referrer = '{referrer}'; restoreScrollPosition(null); await settled()"
     assert open_chapter(steps, "[main.scrollTop, sent]") == [200, []]
 
 
@@ -258,7 +269,7 @@ def test_reload_and_reused_pages_restore_the_servers_position(setup):
     # The outgoing page's last save (70%) reached the server after this page was rendered.
     steps = f"{setup}; restoreScrollPosition(null); saveProgress(true)"
     assert open_chapter(steps, "[main.scrollTop, sent, scrollRestored]") == [0, [["read"]], False]
-    steps += "; await respond(0, true, false, { chapter_index: 0, scroll_percent: 0.7 }); saveProgress(true)"
+    steps += "; await respond(0, true, false, { chapter_index: 0, scroll_percent: 0.7 }); await load(); saveProgress(true)"
     assert open_chapter(steps, "[main.scrollTop, sent]") == [700, [["read"], ["beacon", 0.7]]]
 
 
@@ -269,7 +280,7 @@ def test_failed_position_request_falls_back_to_the_rendered_one(failure):
 
 
 def test_position_is_held_through_taps_and_layout_changes():
-    steps = """await restoreScrollPosition(null);
+    steps = """restoreScrollPosition(null); await settled();
         ['pointerdown', 'keydown', 'click'].forEach(emit); growTo(5100); growTo(10100)"""
     assert open_chapter(steps, "[main.scrollTop, resizers.size]") == [2000, 1]
     # Content outside the chapter (e.g. the search bar) can change the range too.
@@ -280,7 +291,7 @@ def test_position_is_held_through_taps_and_layout_changes():
 
 
 def test_scrolling_takes_over_the_held_position():
-    steps = "await restoreScrollPosition(null); growTo(2100); scrollBy(-100); growTo(4100); saveProgress(true)"
+    steps = "restoreScrollPosition(null); await settled(); growTo(2100); scrollBy(-100); growTo(4100); await load(); saveProgress(true)"
     assert open_chapter(steps, "[main.scrollTop, sent]") == [300, [["beacon", 0.075]]]
 
 
@@ -353,7 +364,7 @@ def test_scroll_spy_follows_anchors_moved_by_search_results():
 
 
 def test_resize_before_any_scroll_event_keeps_the_restored_position():
-    steps = "await restoreScrollPosition(null); keepPositionOnResize(); await load(); nextFrame(); nextFrame()"
+    steps = "restoreScrollPosition(null); await settled(); keepPositionOnResize(); await load(); nextFrame(); nextFrame()"
     assert open_chapter(steps, "main.scrollTop") == 200
 
 
@@ -371,12 +382,12 @@ def test_resize_keeps_the_scrolled_ratio():
 
 def test_requested_scroll_survives_a_layout_change_from_the_same_click():
     # Jumping to a search result also opens the results panel, which changes the scroll range.
-    steps = "await restoreScrollPosition(null); main.scrollHeight = 1400; scrollReaderTo(900); growTo(1500)"
+    steps = "restoreScrollPosition(null); await settled(); main.scrollHeight = 1400; scrollReaderTo(900); growTo(1500); animate()"
     assert open_chapter(steps, "[main.scrollTop, pinnedPercent, resizers.size]") == [900, None, 0]
 
 
 # The chapter is shorter than the window until its images arrive.
-UNSCROLLABLE = "main.scrollHeight = 100; await restoreScrollPosition(null)"
+UNSCROLLABLE = "main.scrollHeight = 100; restoreScrollPosition(null); await settled()"
 IMAGES_ARRIVE = "saveProgress(true); growTo(1100); await load(); saveProgress(true)"
 
 
@@ -391,17 +402,32 @@ def test_requests_that_cannot_scroll_yet_keep_the_saved_position(action):
 
 @pytest.mark.parametrize("key, expected", [("PageDown", 280), ("ArrowUp", 120), ("Home", 0), ("End", 1000)])
 def test_keys_that_scroll_take_over_the_held_position(key, expected):
-    steps = f"{KEYS}; await restoreScrollPosition(null); press('{key}'); growTo(2100); await load()"
-    assert open_chapter(steps, "[main.scrollTop, pinnedPercent]") == [expected, None]
+    # Even if the chapter settles, or grows, before the smooth scroll has begun to move.
+    for settle in ["await load()", "growTo(1100); await load()", "growTo(1200); await load()"]:
+        steps = f"{KEYS}; restoreScrollPosition(null); await settled(); press('{key}'); {settle}; animate()"
+        assert open_chapter(steps, "[main.scrollTop, pinnedPercent]") == [expected, None]
+
+
+def test_settling_does_not_cancel_a_scroll_that_is_starting():
+    # e.g. a wheel tick, which smooth-scrolls without telling us
+    steps = "restoreScrollPosition(null); await settled(); main.animation = 450; await load(); animate()"
+    assert open_chapter(steps, "main.scrollTop") == 450
+
+
+def test_temporary_end_of_a_loading_chapter_is_not_saved():
+    # Reaching 100% marks the book completed for good.
+    steps = """READER.savedProgress = { chapter_index: 0, scroll_percent: 0 };
+        main.scrollHeight = 300; restoreScrollPosition(null); await settled();
+        scrollBy(200); saveProgress(); saveProgress(true)"""
+    assert open_chapter(steps, "[getScrollPercent(), sent]") == [1, []]
+    steps += "; growTo(2100); await load(); saveProgress()"
+    assert open_chapter(steps, "sent") == [["fetch", 0.1]]
 
 
 KEYS = """
     globalThis.Element = class {};
     window.innerHeight = 100;
     window.matchMedia = () => ({ matches: false });
-    const jump = main.scrollTo;
-    main.scrollTo = function (options) { jump.call(this, options); if (options.behavior !== 'instant') emit('scroll'); };
-    main.scrollBy = function ({ top }) { this.scrollTo({ top: this.scrollTop + top }); };
     const press = key => handleReadingKeys({ key, preventDefault() {} })"""
 
 NOTE = """
@@ -415,7 +441,7 @@ NOTE = """
 
 
 def test_editing_a_note_stops_the_held_position_from_moving_the_page():
-    steps = f"{NOTE}; await restoreScrollPosition(null); openInlineEditor(note, 'h'); growTo(5100)"
+    steps = f"{NOTE}; restoreScrollPosition(null); await settled(); openInlineEditor(note, 'h'); growTo(5100)"
     assert open_chapter(steps, "main.scrollTop") == 200
     # An on-screen keyboard resizes the window.
     assert open_chapter(steps + "; keepPositionOnResize(); nextFrame(); nextFrame()", "main.scrollTop") == 200
@@ -424,18 +450,13 @@ def test_editing_a_note_stops_the_held_position_from_moving_the_page():
         == [640, None, [["beacon", 0.128]]]
 
 
-def test_editing_a_note_before_the_chapter_can_scroll_keeps_the_saved_position():
-    steps = f"{NOTE}; {UNSCROLLABLE}; openInlineEditor(note, 'h'); saveProgress(true)"
-    assert open_chapter(steps, "sent") == [["beacon", 0.2]]
-
-
 def test_closing_a_note_without_scrolling_returns_to_the_saved_position():
     steps = f"{NOTE}; {UNSCROLLABLE}; openInlineEditor(note, 'h'); activeInlineEditor = null; {IMAGES_ARRIVE}"
     assert open_chapter(steps, "[main.scrollTop, sent]") == [200, [["beacon", 0.2]]]
 
 
 def test_scrolling_while_editing_a_note_is_not_undone():
-    steps = f"{NOTE}; await restoreScrollPosition(null); openInlineEditor(note, 'h'); scrollBy(300); await load()"
+    steps = f"{NOTE}; restoreScrollPosition(null); await settled(); openInlineEditor(note, 'h'); scrollBy(300); await load()"
     assert open_chapter(steps, "[main.scrollTop, pinnedPercent, pinPaused]") == [500, None, False]
 
 
@@ -558,3 +579,53 @@ def test_matches_found_before_highlights_load_are_refreshed():
 ])
 def test_search_is_literal_and_case_insensitive_on_the_original_text(tree, query, expected):
     assert search_chapter(tree, query) == expected
+
+
+@pytest.mark.parametrize("tree, query, expected", [
+    # Micro sign and Greek mu look alike but lowercase differently; long s is not s.
+    (["p", "5 \u00b5m, 6 \u03bcm"], "\u03bcm", ["\u03bcm"]),
+    (["p", "\u017fo so"], "so", ["so"]),
+    # These do lowercase to the same letter.
+    (["p", "5 \u212a, 6 K, 7 k"], " k", [" \u212a", " K", " k"]),
+    # \u0130 lowercases to an i and a combining dot, so its first half can end a match.
+    (["p", "a\u0130 ai"], "ai", ["a\u0130", "ai"]),
+])
+def test_search_finds_the_same_occurrences_as_the_server(library_search, tree, query, expected):
+    matches = search_chapter(tree, query)
+    assert matches == expected
+    assert len(matches) == library_search("".join(tree[1:]), query)
+
+
+@pytest.fixture
+def library_search(monkeypatch, tmp_path):
+    """Number of matches the server's search reports for a one-chapter book."""
+    import asyncio
+
+    import server
+    from tests.test_server_perf import make_book
+
+    def count(text, query):
+        make_book(tmp_path / "lib_data", [text])
+        return asyncio.run(server.search_book("lib_data", query))["total"]
+
+    monkeypatch.setattr(server, "BOOKS_DIR", str(tmp_path))
+    server.load_book_cached.cache_clear()
+    yield count
+    server.load_book_cached.cache_clear()
+
+
+@pytest.mark.parametrize("left, expected", [(100, 0), (900, 650), (-80, -330)])
+@pytest.mark.parametrize("kind", ["range", "element"])
+def test_matches_in_wide_content_are_revealed_sideways(kind, left, expected):
+    steps = f"""
+        const box = (left, width) => () => ({{ left, right: left + width, width }});
+        const article = {{ id: 'chapterContent', scrollWidth: 9999, clientWidth: 1, scrollLeft: 0 }};
+        const listing = {{ scrollWidth: 2000, clientWidth: 600, scrollLeft: 0,
+            getBoundingClientRect: box(0, 600), parentElement: article }};
+        const line = {{ scrollWidth: 0, clientWidth: 0, parentElement: listing }};
+        const rect = box({left}, 100);
+        const match = '{kind}' === 'range'
+            ? {{ startContainer: {{ parentElement: line }}, getBoundingClientRect: rect }}
+            : {{ scrollWidth: 0, clientWidth: 0, parentElement: listing, getBoundingClientRect: rect }};
+        revealSideways(match)"""
+    assert run_js(f"(() => {{ {steps}; return [listing.scrollLeft, article.scrollLeft]; }})()") == [expected, 0]

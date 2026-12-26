@@ -716,38 +716,32 @@ function handleReadingKeys(e) {
             break;
         case 'ArrowUp':
             e.preventDefault();
-            mainContainer.scrollBy({
-                top: -scrollAmount,
-                behavior: scrollBehavior
-            });
+            scrollReaderTo(mainContainer.scrollTop - scrollAmount, scrollBehavior);
             break;
         case 'ArrowDown':
             e.preventDefault();
-            mainContainer.scrollBy({
-                top: scrollAmount,
-                behavior: scrollBehavior
-            });
+            scrollReaderTo(mainContainer.scrollTop + scrollAmount, scrollBehavior);
             break;
         case ' ':
             if (typeof TtsPlayer !== 'undefined' && TtsPlayer.state && TtsPlayer.state.isActive) return;
             e.preventDefault();
-            mainContainer.scrollBy({ top: e.shiftKey ? -scrollAmount : scrollAmount, behavior: scrollBehavior });
+            scrollReaderTo(mainContainer.scrollTop + (e.shiftKey ? -scrollAmount : scrollAmount), scrollBehavior);
             break;
         case 'PageUp':
             e.preventDefault();
-            mainContainer.scrollBy({ top: -scrollAmount, behavior: scrollBehavior });
+            scrollReaderTo(mainContainer.scrollTop - scrollAmount, scrollBehavior);
             break;
         case 'PageDown':
             e.preventDefault();
-            mainContainer.scrollBy({ top: scrollAmount, behavior: scrollBehavior });
+            scrollReaderTo(mainContainer.scrollTop + scrollAmount, scrollBehavior);
             break;
         case 'Home':
             e.preventDefault();
-            mainContainer.scrollTo({ top: 0, behavior: scrollBehavior });
+            scrollReaderTo(0, scrollBehavior);
             break;
         case 'End':
             e.preventDefault();
-            mainContainer.scrollTo({ top: mainContainer.scrollHeight, behavior: scrollBehavior });
+            scrollReaderTo(mainContainer.scrollHeight, scrollBehavior);
             break;
     }
 }
@@ -1868,8 +1862,9 @@ function requestProgressUpdate() {
     });
 }
 
-// Restore scroll position when returning to a chapter. Until this is true the
-// current position isn't the reader's, so nothing may be saved.
+// Restore scroll position when returning to a chapter. Until this is true nothing may
+// be saved: the position isn't the reader's yet, or missing images make the chapter
+// so short that its end looks reached (which marks the book completed for good).
 let scrollRestored = false;
 // Saved position to hold while images and notes are still changing the chapter's
 // height; null once something else scrolls or the layout is final.
@@ -1890,20 +1885,21 @@ function pausePinnedScroll() {
     scrollRatio = null; // nor may a resize (e.g. the on-screen keyboard) put it back
 }
 
-// Smooth-scroll to a spot the reader asked for. The same click may also change the
-// layout, so don't let that put the pinned position back, unless nothing will move.
-function scrollReaderTo(top) {
+// Scroll to a spot the reader asked for. The layout may change before the scroll gets
+// going, so don't let that put the pinned position back, unless nothing will move.
+function scrollReaderTo(top, behavior = 'smooth') {
     const mainContainer = document.getElementById('main');
     const range = mainContainer.scrollHeight - mainContainer.clientHeight;
     const target = Math.min(range, Math.max(0, top));
     if (Math.abs(target - mainContainer.scrollTop) > 2) releasePinnedScroll();
-    mainContainer.scrollTo({ top: target, behavior: 'smooth' });
+    mainContainer.scrollTo({ top: target, behavior });
 }
 
 function applyPinnedScroll() {
     if (pinnedPercent === null || pinPaused) return;
     const mainContainer = document.getElementById('main');
     const range = mainContainer.scrollHeight - mainContainer.clientHeight;
+    if (range === pinnedLayout?.range) return; // would only cancel a scroll that is starting
     mainContainer.scrollTo({ top: pinnedPercent * range, behavior: 'instant' });
     pinnedLayout = { top: mainContainer.scrollTop, range };
     scrollRatio = pinnedPercent; // a resize may come before the scroll event
@@ -1929,6 +1925,7 @@ function pinScrollUntilSettled(percent) {
     };
 
     pinnedPercent = percent;
+    pinnedLayout = null;
     applyPinnedScroll();
     observer.observe(mainContainer);
     observer.observe(document.getElementById('chapterContent'));
@@ -2019,6 +2016,7 @@ async function restoreScrollPosition(linkJump) {
     if (progress.chapter_index === chapterIndex && progress.scroll_percent > 0.01 && !hasScrolled) {
         pinScrollUntilSettled(progress.scroll_percent);
     }
+    await pageLoaded;
     scrollRestored = true;
 }
 
@@ -2187,18 +2185,39 @@ function collectSearchRuns(content) {
     return runs;
 }
 
+// Lowercase `text` as the server does, with a way back to the original characters a
+// lowercase span covers: a few characters grow when lowercased (İ becomes two units).
+function lowercaseWithOffsets(text) {
+    const lower = text.toLowerCase();
+    if (lower.length === text.length) return { lower, toOriginal: (start, end) => [start, end] };
+
+    const offsets = [];
+    let position = 0;
+    for (const char of text) {
+        for (let i = 0; i < char.toLowerCase().length; i++) offsets.push(position);
+        position += char.length;
+    }
+    offsets.push(position);
+    return {
+        lower,
+        toOriginal(start, end) {
+            while (offsets[end] === offsets[end - 1]) end++; // ends within a character: take all of it
+            return [offsets[start], offsets[end]];
+        }
+    };
+}
+
 function highlightInChapter(query) {
     clearInChapterHighlights();
     searchRanges = [];
     if (!query || query.length < 2) return;
 
-    // Case-insensitive on the original text: lowercasing can change its length (İ)
-    const pattern = new RegExp(query.replace(/[\\^$.*+?()[\]{}|\/]/g, '\\$&'), 'giu');
+    const qLower = query.toLowerCase();
     for (const run of collectSearchRuns(document.getElementById('chapterContent'))) {
-        const text = run.map(entry => entry.node.data).join('');
-        for (const match of text.matchAll(pattern)) {
-            const start = match.index;
-            const end = start + match[0].length;
+        const { lower, toOriginal } = lowercaseWithOffsets(run.map(entry => entry.node.data).join(''));
+        // Step like the server, so the nth match here is the nth result there
+        for (let idx = 0; (idx = lower.indexOf(qLower, idx)) !== -1; idx += query.length) {
+            const [start, end] = toOriginal(idx, idx + qLower.length);
             const first = run[findTextEntry(run, start)];
             const last = run[findTextEntry(run, end - 1)];
             const range = document.createRange();
@@ -2253,10 +2272,23 @@ function markCurrentMatch() {
     return spans[0] || null;
 }
 
+// Bring a match into view inside wide code listings and tables, which scroll sideways.
+function revealSideways(match) {
+    let el = match.startContainer ? match.startContainer.parentElement : match;
+    for (; el && el.id !== 'chapterContent'; el = el.parentElement) {
+        if (el.scrollWidth <= el.clientWidth) continue;
+        const box = el.getBoundingClientRect();
+        const rect = match.getBoundingClientRect();
+        if (rect.left >= box.left && rect.right <= box.right) continue;
+        el.scrollLeft += rect.left - box.left - Math.max(0, (box.width - rect.width) / 2);
+    }
+}
+
 function scrollToCurrentMatch() {
     const match = markCurrentMatch();
     if (!match) return;
 
+    revealSideways(match);
     const rect = match.getBoundingClientRect();
     const main = document.getElementById('main');
     // Land the match in the visible area below the search bar/results panel, not under it.
@@ -2472,4 +2504,4 @@ async function restoreSearch() {
 // ===== OPEN AT THE RIGHT POSITION =====
 const linkJump = findLinkJump({ search: restoreSearch(), highlight: highlightJump, anchor: anchorJump });
 // Record the opened chapter once its position is restored, so it is never saved as 0%.
-Promise.all([restoreScrollPosition(linkJump), pageLoaded]).then(() => setTimeout(saveProgress, 200));
+restoreScrollPosition(linkJump).then(() => setTimeout(saveProgress, 200));
