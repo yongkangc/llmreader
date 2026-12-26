@@ -253,6 +253,12 @@ def open_chapter(steps: str, result: str):
     return run_js(f"(async () => {{ {steps}; return {result}; }})()", OPENING_CHAPTER)
 
 
+def test_a_damaged_saved_position_does_not_block_saving():
+    steps = """navigationType = 'reload'; restoreScrollPosition(null); await load();
+        await respond(0, true, false, null); scrollBy(300); saveProgress(true)"""
+    assert open_chapter(steps, "sent") == [["read"], ["beacon", 0.3]]
+
+
 def test_ordinary_navigation_restores_without_a_request():
     assert open_chapter("restoreScrollPosition(null); await settled()", "[main.scrollTop, sent, scrollRestored]") \
         == [200, [], False]

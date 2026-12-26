@@ -169,19 +169,30 @@ def test_reader_page_embeds_saved_position(library):
 @pytest.mark.parametrize("stored", [
     [1], "x", None, 5, {"s_data": [1]}, {"s_data": None}, {"s_data": "x"}, {"s_data": 5},
 ])
-def test_malformed_stored_progress_reads_as_the_start(library, stored):
+def test_malformed_stored_progress_does_not_break_the_reader_page(library, stored):
     client, tmp = library
     make_book(tmp / "s_data", ["one"])
-    Path(server.PROGRESS_FILE).write_text(json.dumps(stored))
+    progress_file = Path(server.PROGRESS_FILE)
+    progress_file.write_text(json.dumps(stored))
     page = client.get("/read/s_data/0")
     assert page.status_code == 200
     assert 'savedProgress: {"chapter_index": 0, "scroll_percent": 0}' in page.text
-    assert client.get("/").status_code == 200
-    url = "/api/books/s_data/progress"
-    assert client.get(url).json() == {"chapter_index": 0, "scroll_percent": 0, "percent_complete": 0}
-    # Saving works again.
-    assert client.put(url, json={"chapter_index": 0, "scroll_percent": 0.5, "total_chapters": 1}).status_code == 200
-    assert client.get(url).json()["scroll_percent"] == 0.5
+    assert json.loads(progress_file.read_text()) == stored
+
+
+def test_saving_progress_preserves_other_books_records(library):
+    client, tmp = library
+    make_book(tmp / "s_data", ["one"])
+    others = {"a": [1], "b": None, "c": "x", "d": 5, "e": {"chapter_index": 2, "extra": True}}
+    progress_file = Path(server.PROGRESS_FILE)
+    progress_file.write_text(json.dumps(others))
+    payload = {"chapter_index": 0, "scroll_percent": 0.5, "total_chapters": 1}
+    assert client.get("/read/s_data/0").status_code == 200
+    assert client.put("/api/books/s_data/progress", json=payload).status_code == 200
+    assert client.put("/api/books/s_data/completed", json={"completed": True}).status_code == 200
+    stored = json.loads(progress_file.read_text())
+    assert stored.pop("s_data")["scroll_percent"] == 0.5
+    assert stored == others
 
 
 def page_highlights(client, url):

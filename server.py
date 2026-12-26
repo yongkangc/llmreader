@@ -433,9 +433,7 @@ def load_progress() -> Dict[str, Any]:
         return {}
     try:
         with open(PROGRESS_FILE, 'r', encoding='utf-8') as f:
-            progress = json.load(f)
-        # Skip damaged records, so their books start from the defaults
-        return {book_id: record for book_id, record in progress.items() if isinstance(record, dict)}
+            return json.load(f)
     except Exception as e:
         print(f"Error loading progress: {e}")
         return {}
@@ -966,7 +964,11 @@ async def read_chapter(request: Request, book_id: str, chapter_ref: str):
     next_idx = chapter_index + 1 if chapter_index < len(book.spine) - 1 else None
 
     derived = get_book_derived(book_id, book)
-    progress = load_progress().get(book_id, {})
+    # Damaged progress only costs the reading position, not the page
+    all_progress = load_progress()
+    progress = all_progress.get(book_id) if isinstance(all_progress, dict) else None
+    if not isinstance(progress, dict):
+        progress = {}
 
     return templates.TemplateResponse(request, "reader.html", {
         "book": book,

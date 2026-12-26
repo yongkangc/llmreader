@@ -2066,7 +2066,7 @@ async function restoreSavedPosition() {
 
 // Only restore if we're on the same chapter that was saved
 function isSavedHere(progress) {
-    return progress.chapter_index === chapterIndex && progress.scroll_percent > 0.01;
+    return progress?.chapter_index === chapterIndex && progress.scroll_percent > 0.01;
 }
 
 async function restoreScrollPosition(linkJump) {
