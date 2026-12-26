@@ -9,13 +9,13 @@ import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "static" / "reader-page.js"
 FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "findActiveSection",
-             "progressPayload", "saveProgress", "delayedSave", "saveLeftPage", "saveHiddenPage", "saveOpenedChapter", "getRangeOffsets", "createRangeFromOffsets", "getTextNodesInRange", "applyFontSettings", "saveReopenedPage", "scrollToPercent",
+             "progressPayload", "saveProgress", "delayedSave", "saveLeftPage", "saveHiddenPage", "saveOpenedChapter", "getRangeOffsets", "createRangeFromOffsets", "getTextNodesInRange", "saveReopenedPage", "scrollToPercent",
              "loadSavedProgress", "isSavedHere",
              "overallPercentFor", "linksToSpot", "chapterFitsWindow", "waitUntilScrollable", "restoreScrollPosition",
              "trackScrollRatio", "keepPositionOnResize",
              "setupTocScrollSpy", "collectSearchRuns", "highlightInChapter",
              "clearInChapterHighlights", "markCurrentMatch", "refreshSearchMatches",
-             "openInlineEditor", "closeInlineEditor", "lowercaseWithOffsets",
+             "lowercaseWithOffsets",
              "scrollToCurrentMatch", "jumpToAnchor", "scrollToAnchor",
              "performSearch", "restoreSearch", "decodeEscapes", "findAnchorTarget", "findAndGo",
              "loadHighlights", "keepSelection", "showEditedNote", "fetchHighlights", "newestHighlightAt", "addHighlightMarkListeners", "createHighlightInstant", "upsertLoadedHighlight", "findHighlightById",
@@ -86,7 +86,7 @@ let changedHighlightIds = new Set();
 let scrollRestored = true, lastSavedProgress = null, inFlightSave = null, timesHidden = 0;
 let position = 0.1, beaconAccepts = true;
 const UNCACHED = { cache: 'no-store' };
-let LIVE_TOC_SECTIONS = 1, sectionOffsetsStale = true, activeInlineEditor = null, notesPending = false, highlightsReady = Promise.resolve();
+let LIVE_TOC_SECTIONS = 1, activeInlineEditor = null, notesPending = false, highlightsReady = Promise.resolve();
 const sectionWeights = null;
 globalThis.document = { visibilityState: 'visible', getElementById: () => null };
 const hide = () => { document.visibilityState = 'hidden'; saveHiddenPage(); };
@@ -430,6 +430,9 @@ SECTIONS = """
         globalThis.ResizeObserver = class { constructor(f) { this.f = f; } observe(el) { observed.set(el, this.f); } };
         globalThis.MutationObserver = class { constructor(f) { this.f = f; } observe(el, options) { observed.set(options, this.f); } };
         const mutated = () => observed.forEach((f, options) => { if (options.childList && options.subtree) f(); });
+        const restyled = attribute => observed.forEach((f, options) => {
+            if (options.attributes && options.subtree && options.attributeFilter.includes(attribute)) f();
+        });
         READER.chapterHref = 'c';
         const container = {}, content = {
             parentElement: container, addEventListener: (type, f, capture) => { document[`on${type}`] = f; if (capture) captured.push(type); },
@@ -457,26 +460,15 @@ def test_scroll_spy_follows_anchors_moved_by_search_results():
     assert open_chapter(steps, "seen") == ["a", "b", "a", "b"]
 
 
-def test_scroll_spy_follows_anchors_moved_by_switching_notes():
-    # From a note above "b" to an equally tall one below it: nothing is resized.
-    steps = f"""{NOTE}; {SECTIONS}; openInlineEditor(note, 'h');
-        const seen = [scrollTo(400), scrollTo(480)];
-        openInlineEditor(makeNote(), 'i'); tops.b -= 100;
-        seen.push(scrollTo(400), scrollTo(300))"""
-    assert open_chapter(steps, "seen") == ["a", "b", "b", "a"]
-
-
-def test_scroll_spy_follows_anchors_moved_by_typography():
-    # Lines above and below "b" wrap differently, but the chapter stays as tall: nothing is resized.
-    steps = f"""{SECTIONS}; const seen = [scrollTo(400), scrollTo(480), scrollTo(460)];
-        Object.assign(globalThis, {{
-            currentFontSize: 18, currentFontFamily: 'mono', fontFamilies: {{ mono: 'monospace' }},
-            readerSettings: {{ measure: 66, lineHeight: 1.7 }}, applyReaderTheme() {{}},
-        }});
-        content.style = {{}}; anchors.fontSizeValue = {{}};
-        applyFontSettings(); tops.b -= 31;
-        seen.push(scrollTo(460))"""
-    assert open_chapter(steps, "seen") == ["a", "b", "a", "b"]
+@pytest.mark.parametrize("attribute", ["class", "style"])
+def test_scroll_spy_follows_anchors_moved_by_classes_and_styles(attribute):
+    # E.g. typography, another paragraph read aloud, or a note opened, or growing while typing in
+    # a box of fixed height: nothing is resized.
+    steps = f"""{SECTIONS}; const seen = [scrollTo(400), scrollTo(480)]; tops.b += 100; measured = 0;
+        for (let i = 0; i < 50; i++) restyled('{attribute}');
+        const scheduled = frames.length; seen.push(scrollTo(490), scrollTo(580), scrollTo(470))"""
+    # Measured once, by the next scroll, however many there were.
+    assert open_chapter(steps, "[seen, scheduled, measured, frames.length]") == [["a", "b", "a", "b", "a"], 0, 2, 0]
 
 
 def test_scroll_spy_follows_anchors_moved_by_notes_in_a_box():
@@ -594,22 +586,6 @@ def test_temporary_end_of_a_loading_chapter_is_not_saved():
     assert open_chapter(steps, "sent") == [["read"], ["fetch", 0.1]]
 
 
-NOTE = """
-    globalThis.findHighlightById = () => ({ note: 'text' });
-    globalThis.autoGrowTextarea = globalThis.saveInlineNoteToServer = () => {};
-    globalThis.inlineNoteSaveTimers = {};
-    const makeNote = (id = 'h') => {
-        const classes = new Set();
-        const parts = {
-            value: '', focus: () => document.onfocusin?.(), removeEventListener() {},
-            addEventListener() {},
-        };
-        return {
-            classList: { add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c) },
-            dataset: { forHighlight: id }, querySelector: () => parts, scrollIntoView() {},
-        };
-    };
-    const note = makeNote()"""
 # `tree` nests [name, ...children]; strings are text nodes.
 SEARCHED_CHAPTER = """
 Text.prototype.nodeType = 3;

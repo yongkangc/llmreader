@@ -184,7 +184,6 @@ const LIVE_TOC_SECTIONS = 100;
 
 // Scroll-spy: keep the TOC in sync with the section being read when one file
 // holds several TOC entries (e.g. a whole book in a single chapter).
-let sectionOffsetsStale = true;
 function setupTocScrollSpy() {
     const main = document.getElementById('main');
     if (!main) return;
@@ -227,6 +226,7 @@ function setupTocScrollSpy() {
 
     let ticking = false;
     let currentLink = null;
+    let sectionOffsetsStale = true;
     let alwaysMeasure = false;
     function update() {
         ticking = false;
@@ -262,9 +262,12 @@ function setupTocScrollSpy() {
     const content = document.getElementById('chapterContent');
     [main, content.parentElement, content].forEach(el => resizeObserver.observe(el));
     // Within a box of fixed height, or between two places, things can also change without
-    // changing the chapter's height: switching notes,
-    content.addEventListener('focusin', () => { sectionOffsetsStale = true; });
-    // showing highlights and notes,
+    // changing the chapter's height: typography, opening and typing notes (which sets their
+    // height), and the paragraph read aloud, all through classes and styles. Reading aloud
+    // changes those with every word, so wait for the next scroll to measure.
+    new MutationObserver(() => { sectionOffsetsStale = true; })
+        .observe(content, { attributes: true, attributeFilter: ['class', 'style'], subtree: true });
+    // Showing highlights and notes,
     new MutationObserver(onLayoutChange).observe(content, { childList: true, subtree: true });
     // opening one <details> that closes another, and images, media or fonts arriving. Most of
     // these events don't bubble.
@@ -493,7 +496,6 @@ function applyFontSettings() {
     content.style.fontFamily = fontFamilies[currentFontFamily];
     content.style.maxWidth = readerSettings.measure + 'ch';
     content.style.lineHeight = readerSettings.lineHeight;
-    sectionOffsetsStale = true; // lines can wrap differently without changing the chapter's height
 
     // Update the size display
     document.getElementById('fontSizeValue').textContent = currentFontSize;
