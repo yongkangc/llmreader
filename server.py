@@ -399,7 +399,8 @@ def read_book_highlights(book_id: str) -> List[Dict[str, Any]]:
         _refresh_highlights_cache()
         if _HIGHLIGHTS_CACHE["snapshot"] is None:
             _HIGHLIGHTS_CACHE["snapshot"] = pickle.loads(_HIGHLIGHTS_CACHE["blob"])
-        return _HIGHLIGHTS_CACHE["snapshot"].get(book_id, {}).get("highlights", [])
+        records = _HIGHLIGHTS_CACHE["snapshot"].get(book_id, {}).get("highlights")
+        return [hl for hl in records or [] if isinstance(hl, dict)]  # skip damaged entries
     except Exception as e:
         print(f"Error loading highlights: {e}")
         return []
@@ -979,11 +980,8 @@ async def read_chapter(request: Request, book_id: str, chapter_ref: str):
             "chapter_index": progress.get("chapter_index", 0),
             "scroll_percent": progress.get("scroll_percent", 0),
         },
-        "has_notes": any(
-            h.get("chapter_index") == chapter_index and normalize_highlight_note(h.get("note")).strip()
-            for h in read_book_highlights(book_id)
-        ),
-    }, headers={"Cache-Control": "private, no-cache"})  # it embeds the reading position
+        "highlights": chapter_highlights(book_id, chapter_index),
+    }, headers={"Cache-Control": "private, no-cache"})  # it embeds the reading position and highlights
 
 _IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
 
@@ -1387,17 +1385,21 @@ async def get_all_highlights():
     return hydrate_highlights_collection(highlights)
 
 
+def chapter_highlights(book_id: str, chapter_index: Optional[int] = None) -> List[Dict[str, Any]]:
+    """A book's highlights as the reader page expects them, optionally limited to one chapter."""
+    return [
+        hydrate_highlight_record(hl)
+        for hl in read_book_highlights(book_id)
+        if chapter_index is None or hl.get("chapter_index") == chapter_index
+    ]
+
+
 @app.get("/api/books/{book_id}/highlights")
 async def get_book_highlights(book_id: str, chapter_index: Optional[int] = None):
     """
     Returns highlights for a specific book, optionally limited to one chapter.
     """
-    book_highlights = [
-        hydrate_highlight_record(hl)
-        for hl in read_book_highlights(book_id)
-        if chapter_index is None or hl.get("chapter_index") == chapter_index
-    ]
-    return {"highlights": book_highlights}
+    return {"highlights": chapter_highlights(book_id, chapter_index)}
 
 
 @app.post("/api/books/{book_id}/highlights")

@@ -17,8 +17,8 @@ FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "fin
              "clearInChapterHighlights", "markCurrentMatch", "refreshSearchMatches",
              "openInlineEditor", "closeInlineEditor", "lowercaseWithOffsets", "canScrollTo",
              "scrollToCurrentMatch", "startReaderJump", "jumpToAnchor", "scrollToAnchor",
-             "performSearch", "restoreSearch",
-             "loadHighlights", "createHighlightInstant", "upsertLoadedHighlight", "findHighlightById",
+             "performSearch", "restoreSearch", "decodeEscapes", "findAnchorTarget", "findAndGo",
+             "isFreshPage", "fetchHighlights", "loadHighlights", "createHighlightInstant", "upsertLoadedHighlight", "findHighlightById",
              "removeHighlightLocally", "normalizeHighlightTags"]
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
@@ -79,8 +79,8 @@ function restore(paragraphs, highlights) {
 
 # Records each save as [transport, scroll_percent]; tests settle the fetches themselves.
 FAKE_PROGRESS_PAGE = """
-const READER = { root: '', savedProgress: { chapter_index: 0, scroll_percent: 0.2 }, hasNotes: false }, bookId = 'b', chapterIndex = 0, totalChapters = 1;
-let scrollRestored = true, lastSavedProgress = null, inFlightSave = null;
+const READER = { root: '', savedProgress: { chapter_index: 0, scroll_percent: 0.2 }, chapterIndex: 0 }, bookId = 'b', chapterIndex = 0, totalChapters = 1;
+let scrollRestored = true, highlightsSettled = true, lastSavedProgress = null, inFlightSave = null;
 let position = 0.1, beaconAccepts = true;
 let sectionOffsetsStale = true, activeInlineEditor = null, onEditorClosed = () => {}, latestJump = null, supersedeOpening;
 const openingSuperseded = new Promise(resolve => { supersedeOpening = resolve; });
@@ -184,6 +184,9 @@ def test_scroll_spy_finds_section_at_position(position, expected):
     # Scrolling back while a newer position is being saved still needs a save.
     ("saveProgress(); await respond(0); position = 0.2; saveProgress(); position = 0.1; saveProgress()",
      [["fetch", 0.1], ["fetch", 0.2], ["fetch", 0.1]]),
+    # Not the end while notes may still make the chapter longer.
+    ("position = 1; highlightsSettled = false; saveProgress(); highlightsSettled = true; saveProgress(true)",
+     [["fetch", 0.99], ["beacon", 1]]),
     # Never before the saved position is known.
     ("scrollRestored = false; saveProgress(true)", []),
 ])
@@ -239,7 +242,8 @@ let load, land;
 const pageLoaded = new Promise(resolve => { load = async () => { resolve(); await settled(); }; });
 const linkJump = new Promise(resolve => { land = async () => { resolve(); await settled(); }; });
 let showHighlights;
-const highlightsReady = new Promise(resolve => { showHighlights = async () => { resolve(); await settled(); }; });
+let highlightsReady = new Promise(resolve => { showHighlights = async () => { resolve(); await settled(); }; });
+showHighlights(); // they come with the page
 const anchorJump = pageLoaded;
 """
 
@@ -285,16 +289,14 @@ def test_failed_position_request_falls_back_to_the_rendered_one(failure):
     assert open_chapter(steps, "main.scrollTop") == 200
 
 
-def test_chapters_without_notes_do_not_wait_for_highlights():
-    steps = "restoreScrollPosition(null); await load(); scrollBy(100); saveProgress(true)"
-    assert open_chapter(steps, "sent") == [["beacon", 0.3]]
-    # Highlights arriving later leave the page alone, even a scroll that is just starting.
-    steps += "; main.animation = 450; await showHighlights(); animate()"
-    assert open_chapter(steps, "main.scrollTop") == 450
-
-
-# Without its notes the chapter fits the window, so its own position is 0%.
-WITHOUT_NOTES = "READER.hasNotes = true; main.scrollHeight = 100; restoreScrollPosition(null); await settled()"
+# Going back to the page reuses its old HTML, so the highlights are requested. Without
+# its notes the chapter fits the window, so its own position is 0%.
+WITHOUT_NOTES = """navigationType = 'back_forward'; highlightsSettled = false;
+    highlightsReady = new Promise(resolve => {
+        showHighlights = async () => { highlightsSettled = true; resolve(); await settled(); };
+    });
+    main.scrollHeight = 100; restoreScrollPosition(null); await load();
+    await respond(0, true, false, { chapter_index: 0, scroll_percent: 0.2 })"""
 NOTES_ARRIVE = "main.scrollHeight = 2100; await showHighlights(); saveProgress(true)"
 
 
@@ -303,30 +305,24 @@ NOTES_ARRIVE = "main.scrollHeight = 2100; await showHighlights(); saveProgress(t
     "main.clientHeight = 50; keepPositionOnResize(); nextFrame(); nextFrame(); emit('scroll')",
 ])
 def test_the_position_waits_for_late_notes(while_waiting):
-    steps = f"{WITHOUT_NOTES}; await load(); {while_waiting}; {NOTES_ARRIVE}"
-    assert open_chapter(steps, "[getScrollPercent(), sent]") == [0.2, [["beacon", 0.2]]]
+    steps = f"{WITHOUT_NOTES}; {while_waiting}; {NOTES_ARRIVE}"
+    assert open_chapter(steps, "[getScrollPercent(), sent.slice(1)]") == [0.2, [["beacon", 0.2]]]
 
 
-def test_notes_that_arrive_early_restore_the_position_before_load():
-    assert open_chapter(f"{WITHOUT_NOTES}; {NOTES_ARRIVE}", "[main.scrollTop, sent]") == [400, []]
-
-
-@pytest.mark.parametrize("early", [True, False])
-def test_scrolling_while_waiting_for_notes_wins(early):
-    steps = "scrollBy(300); await load()" if early else "await load(); scrollBy(300)"
-    steps = f"{WITHOUT_NOTES.replace('100', '1100')}; {steps}; await settled(); saveProgress(true)"
-    assert open_chapter(steps, "sent") == [["beacon", 0.3]]
+def test_scrolling_while_waiting_for_notes_wins():
+    steps = f"{WITHOUT_NOTES}; main.scrollHeight = 1100; scrollBy(300); await settled(); saveProgress(true)"
+    assert open_chapter(steps, "sent.slice(1)") == [["beacon", 0.3]]
     assert open_chapter(f"{steps}; {NOTES_ARRIVE}", "main.scrollTop") == 300
 
 
-def test_scrolling_on_reload_while_waiting_for_notes_wins():
-    steps = f"""navigationType = 'reload'; {WITHOUT_NOTES.replace('100', '1100')}; await load(); await {POSITION};
-        scrollBy(300); await settled(); saveProgress(true); {NOTES_ARRIVE}"""
-    assert open_chapter(steps, "[main.scrollTop, sent[1]]") == [300, ["beacon", 0.3]]
+def test_scrolling_to_the_end_while_waiting_for_notes_does_not_complete_the_book():
+    steps = f"""{WITHOUT_NOTES}; main.scrollHeight = 1100; scrollBy(1000); await settled(); saveProgress(true);
+        {NOTES_ARRIVE}"""
+    assert open_chapter(steps, "sent.slice(1)") == [["beacon", 0.99], ["beacon", 0.5]]
 
 
 def test_a_jump_while_waiting_for_notes_wins():
-    steps = f"{WITHOUT_NOTES}; startReaderJump('tts'); await load(); {NOTES_ARRIVE}"
+    steps = f"{WITHOUT_NOTES}; startReaderJump('tts'); {NOTES_ARRIVE}"
     assert open_chapter(steps, "main.scrollTop") == 0
 
 
@@ -469,7 +465,7 @@ def test_editing_a_note_postpones_the_saved_position(before_load):
 
 @pytest.mark.parametrize("saved", ["chapter_index: 1, scroll_percent: 0.7", "chapter_index: 0, scroll_percent: 0"])
 def test_editing_a_note_does_not_block_saving_with_nothing_to_restore(saved):
-    steps = f"""{NOTE}; READER.hasNotes = true; navigationType = 'reload'; restoreScrollPosition(null);
+    steps = f"""{NOTE}; navigationType = 'reload'; restoreScrollPosition(null);
         await load(); openInlineEditor(note, 'h'); scrollBy(100);
         await respond(0, true, false, {{ {saved} }}); saveProgress(true)"""
     assert open_chapter(steps, "[main.scrollTop, sent]") == [100, [["read"], ["beacon", 0.1]]]
@@ -654,7 +650,7 @@ PICK_SECTION = """window.location.hash = '#section';
     globalThis.updateActiveTOCItem = () => {};
     main.getBoundingClientRect = () => ({ top: 0 });
     const section = { style: {}, getBoundingClientRect: () => ({ top: 620 - main.scrollTop }) };
-    document.getElementById = id => id === 'missing' ? null : id === 'section' ? section : main;
+    document.getElementById = id => ({ section, 'café': section, '100%': section, 'a%20b': section, main })[id] ?? null;
     const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
     jumpToAnchor()"""
 LAND = "await wait(120); animate(); emit('scrollend'); await settled()"
@@ -684,6 +680,43 @@ def test_picking_a_section_that_does_not_exist_keeps_the_restore():
         {PICK_SECTION.replace("'#section'", "'#missing'")};
         await respond(0, true, false, {{ chapter_index: 0, scroll_percent: 0.2 }})"""
     assert open_chapter(steps, "main.scrollTop") == 200
+
+
+@pytest.mark.parametrize("hash_", ["#caf%C3%A9", "#100%", "#a%20b", "#section"])
+def test_picking_a_section_finds_encoded_and_oddly_named_anchors(hash_):
+    steps = f"""media = {{}}; navigationType = 'reload'; restoreScrollPosition(null);
+        {PICK_SECTION.replace("#section", hash_)}; await load(); {LAND};
+        await respond(0, true, false, {{ chapter_index: 0, scroll_percent: 0.2 }}); saveProgress(true)"""
+    assert open_chapter(steps, "[main.scrollTop, sent]") == [600, [["read"], ["beacon", 0.6]]]
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("caf%C3%A9 %27", "café '"), ("100%", "100%"), ("100%25", "100%"),
+    ("%E9 caf%C3%A9%", "%E9 café%"),  # malformed escapes don't spoil the others
+])
+def test_decoding_escapes(text, expected):
+    assert run_js(f"decodeEscapes({json.dumps(text)})") == expected
+
+
+@pytest.mark.parametrize("href, anchor", [
+    ("ch%C3%A9.html#caf%C3%A9", "#caf%C3%A9"), ("ch%C3%A9.html#100%", "#100%"),
+])
+def test_picking_the_current_section_again_jumps_again(href, anchor):
+    # Like a browser: the hash reads back encoded, and only a change fires hashchange.
+    steps = f"""
+        let hash = '', jumps = [];
+        globalThis.spineMap = {{ 'ché.html': 0 }};
+        globalThis.window = {{ innerWidth: 1000, location: {{
+            get hash() {{ return hash; }},
+            set hash(value) {{
+                const next = '#' + value.replace(/[^ -~]/g, encodeURIComponent);
+                if (next !== hash) jumps.push('changed');
+                hash = next;
+            }},
+        }} }};
+        jumpToAnchor = () => jumps.push('again');
+        findAndGo('{href}'); findAndGo('{href}')"""
+    assert run_js(f"(async () => {{ {steps}; return [hash, jumps]; }})()") == [anchor, ["changed", "again"]]
 
 
 # Read-aloud starts at a paragraph `top` px down that is taller than the window.
@@ -761,6 +794,18 @@ def test_late_highlights_response_keeps_what_the_reader_did(steps, expected):
     result = run_js(f"(async () => {{ {steps}; return [loadedHighlights.map(h => [h.id, h.note]), marks.sort()]; }})()",
                     HIGHLIGHTING)
     assert result == [expected, sorted(name for name, _ in expected)]
+
+
+@pytest.mark.parametrize("navigation, expected", [
+    ("{ type: 'navigate' }", [["old"], []]), ("{ type: 'reload' }", [["old"], []]),
+    ("{ type: 'back_forward' }", [["new"], [["read"]]]),  # may be old HTML
+    ("null", [["new"], [["read"]]]),
+])
+def test_highlights_come_with_the_page_when_it_is_fresh(navigation, expected):
+    steps = f"""performance.getEntriesByType = () => [{navigation}];
+        READER.highlights = [highlight('old')]; const loaded = loadHighlights();
+        if (requests.length) listed(highlight('new')); await loaded"""
+    assert run_js(f"(async () => {{ {steps}; return [marks, sent]; }})()", HIGHLIGHTING) == expected
 
 
 # Search responses list one local match per entry; records which index is scrolled to.

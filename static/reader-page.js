@@ -34,11 +34,24 @@ let loadedHighlights = [];
 // Pass the spine data from python to JS
 const spineMap = READER.spineMap;
 
+// Decode URL escapes (e.g. %27 → '), leaving any that are malformed as they are.
+function decodeEscapes(text) {
+    return text.replace(/(?:%[0-9a-f]{2})+/gi, escapes => {
+        try { return decodeURIComponent(escapes); } catch (e) { return escapes; }
+    });
+}
+
+// The element the URL's anchor points to, which browsers find as written or decoded.
+function findAnchorTarget() {
+    const id = window.location.hash.substring(1);
+    return document.getElementById(id) || document.getElementById(decodeEscapes(id));
+}
+
 function findAndGo(filename) {
     // The TOC usually has specific filenames e.g. "text/part001.html"
     // Sometimes it has anchors "text/part001.html#header"
-    // Decode URL-encoded characters (e.g. %27 → ') to match spineMap keys
-    try { filename = decodeURIComponent(filename); } catch(e) {}
+    // Decode it to match spineMap keys
+    filename = decodeEscapes(filename);
     const cleanFile = filename.split('#')[0];
     const anchor = filename.split('#')[1];
 
@@ -47,11 +60,10 @@ function findAndGo(filename) {
     // Same chapter: just move to the anchor (many books keep several sections in one file).
     if (idx === READER.chapterIndex && anchor) {
         if (window.innerWidth <= 768) closeSidebar();
-        if (window.location.hash === '#' + anchor) {
-            jumpToAnchor();
-        } else {
-            window.location.hash = anchor;
-        }
+        const previousHash = window.location.hash;
+        window.location.hash = anchor;
+        // The same section again: there is no hashchange event
+        if (window.location.hash === previousHash) jumpToAnchor();
         return;
     }
 
@@ -73,7 +85,7 @@ function findAndGo(filename) {
 // Go to the URL's anchor on the reader's request.
 function jumpToAnchor() {
     const started = scrollToAnchor();
-    if (document.getElementById(window.location.hash.substring(1))) startReaderJump('anchor', started);
+    if (findAnchorTarget()) startReaderJump('anchor', started);
     updateActiveTOCItem();
 }
 
@@ -82,9 +94,7 @@ async function scrollToAnchor() {
     // Check if there's a hash in the URL
     const hash = window.location.hash;
     if (hash) {
-        // Remove the # to get the element ID
-        const elementId = hash.substring(1);
-        const targetElement = document.getElementById(elementId);
+        const targetElement = findAnchorTarget();
 
         if (targetElement) {
             await new Promise(resolve => setTimeout(resolve, 100));
@@ -138,9 +148,7 @@ function scrollSidebarToActive() {
 }
 
 function tocLinkHref(link) {
-    let href = link.dataset.href || '';
-    try { href = decodeURIComponent(href); } catch (e) {}
-    return href;
+    return decodeEscapes(link.dataset.href || '');
 }
 
 function activateTOCLink(activeLink, { revealInSidebar = true } = {}) {
@@ -166,8 +174,7 @@ function activateTOCLink(activeLink, { revealInSidebar = true } = {}) {
 
 function updateActiveTOCItem() {
     const currentChapterFile = READER.chapterHref;
-    let currentHash = window.location.hash.substring(1);
-    try { currentHash = decodeURIComponent(currentHash); } catch (e) {}
+    const currentHash = decodeEscapes(window.location.hash.substring(1));
     const targetHref = currentHash ? `${currentChapterFile}#${currentHash}` : currentChapterFile;
 
     let exactLink = null;
@@ -978,12 +985,23 @@ function createContentTextWalker(content) {
 // older than what happened to them here.
 const createdHighlightIds = new Set();
 
-// Load highlights for current chapter on page load
+// Whether the page was just rendered: going back or restoring a tab may reuse old HTML.
+function isFreshPage() {
+    const navigation = performance.getEntriesByType('navigation')[0];
+    return Boolean(navigation) && navigation.type !== 'back_forward' && !document.wasDiscarded;
+}
+
+async function fetchHighlights() {
+    const response = await fetch(`${READER.root}/api/books/${bookId}/highlights?chapter_index=${chapterIndex}`);
+    return (await response.json()).highlights;
+}
+
+// Show the chapter's highlights and notes, which come with the page
+let highlightsSettled = false;
 async function loadHighlights() {
     try {
-        const response = await fetch(`${READER.root}/api/books/${bookId}/highlights?chapter_index=${chapterIndex}`);
-        const data = await response.json();
-        const savedHighlights = data.highlights
+        const highlights = await (isFreshPage() ? READER.highlights : fetchHighlights());
+        const savedHighlights = highlights
             .filter(h => h.chapter_index === chapterIndex && !createdHighlightIds.has(h.id))
             .map(highlight => ({
                 ...highlight,
@@ -998,6 +1016,7 @@ async function loadHighlights() {
     } catch (error) {
         console.error('Failed to load highlights:', error);
     }
+    highlightsSettled = true;
 }
 
 // Scroll to a highlight if the URL hash contains a highlight ID
@@ -2019,10 +2038,8 @@ async function restoreSavedPosition() {
 
     // Notes make the chapter longer, so its percentages mean nothing without them. And
     // don't scroll away from one being edited. Nothing is saved in the meantime.
-    if (READER.hasNotes) {
-        yieldToScrolling(highlightsReady);
-        await Promise.race([highlightsReady, openingSuperseded]);
-    }
+    yieldToScrolling(highlightsReady);
+    await Promise.race([highlightsReady, openingSuperseded]);
     await editorClosed();
     if (!latestJump) scrollToPercent(progress.scroll_percent);
 }
@@ -2044,9 +2061,11 @@ async function restoreScrollPosition(linkJump) {
 }
 
 function progressPayload() {
+    // Without its notes the chapter's end isn't final, and 100% marks the book completed for good
+    const maxPercent = highlightsSettled ? 1 : 0.99;
     return JSON.stringify({
         chapter_index: chapterIndex,
-        scroll_percent: getScrollPercent(),
+        scroll_percent: Math.min(getScrollPercent(), maxPercent),
         total_chapters: totalChapters
     });
 }
