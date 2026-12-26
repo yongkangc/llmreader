@@ -12,7 +12,7 @@ const UNCACHED = { cache: 'no-store' };
 let currentSelection = null;
 let currentHighlightId = null;
 let loadedHighlights = [];
-let highlightChanges = 0; // made on this page and confirmed by the server
+let changedHighlightIds = new Set(); // changes made here and confirmed since the last request for all began
 // Helper to map TOC filenames to Spine Indices
 // Pass the spine data from python to JS
 const spineMap = READER.spineMap;
@@ -824,7 +824,7 @@ function findHighlightById(highlightId) {
 }
 
 function upsertLoadedHighlight(highlight) {
-    highlightChanges++;
+    changedHighlightIds.add(highlight.id);
     const normalizedHighlight = {
         ...highlight,
         note: highlight.note || '',
@@ -959,7 +959,7 @@ function unwrapHighlightMarks(highlightId) {
 }
 
 function removeHighlightLocally(highlightId) {
-    highlightChanges++;
+    changedHighlightIds.add(highlightId);
     removeInlineNote(highlightId);
     unwrapHighlightMarks(highlightId);
 
@@ -998,6 +998,7 @@ function createContentTextWalker(content) {
 
 // The chapter's current highlights. `timeout` (ms) gives up on a stalled request.
 async function fetchHighlights(timeout) {
+    changedHighlightIds.clear();
     const controller = new AbortController();
     const timer = timeout && setTimeout(() => controller.abort(), timeout);
     try {
@@ -1015,31 +1016,34 @@ async function fetchHighlights(timeout) {
 async function loadHighlights() {
     try {
         await pageLoaded;
-        let highlights, changesBefore;
-        do { // again if something was changed here meanwhile: the answer may be from before that
-            changesBefore = highlightChanges;
-            highlights = await fetchHighlights(5000).catch(error => {
-                console.error('Failed to load highlights, trying again:', error);
-                return fetchHighlights();
+        const highlights = await fetchHighlights(5000).catch(error => {
+            console.error('Failed to load highlights, trying again:', error);
+            return fetchHighlights();
+        });
+
+        // The server's list replaces what is known here, in its order: the newest is last, see
+        // newestHighlightAt. Only what was changed here since asking may be missing from it.
+        const isChanged = ({ id }) => changedHighlightIds.has(id);
+        const savedHighlights = highlights
+            .filter(highlight => !isChanged(highlight) || findHighlightById(highlight.id)) // not deleted here
+            .map(highlight => isChanged(highlight) ? findHighlightById(highlight.id) : {
+                ...highlight,
+                note: highlight.note || '',
+                tags: normalizeHighlightTags(highlight.tags || [])
             });
-        } while (highlightChanges !== changesBefore);
-
-        const savedHighlights = highlights.map(highlight => ({
-            ...highlight,
-            note: highlight.note || '',
-            tags: normalizeHighlightTags(highlight.tags || [])
-        }));
-        // Those made on this page are marked already, but may have been edited since
-        const newHighlights = savedHighlights.filter(highlight => !findHighlightById(highlight.id));
-        const editedHighlights = savedHighlights.filter(highlight => findHighlightById(highlight.id));
-        editedHighlights.forEach(showEditedNote);
-        // In the server's order: the newest is last, see newestHighlightAt
         const savedIds = new Set(savedHighlights.map(({ id }) => id));
-        loadedHighlights = [...loadedHighlights.filter(({ id }) => !savedIds.has(id)), ...savedHighlights];
-        editedHighlights.forEach(updateHighlightMarkMetadata);
+        const newHighlights = savedHighlights.filter(({ id }) => !findHighlightById(id));
+        const editedHighlights = savedHighlights.filter(highlight => findHighlightById(highlight.id) && !isChanged(highlight));
+        const deletedHighlights = loadedHighlights.filter(highlight => !savedIds.has(highlight.id) && !isChanged(highlight));
 
-        applyHighlightsToDOM(newHighlights);
-        if (newHighlights.length > 0) refreshSearchMatches();
+        editedHighlights.forEach(showEditedNote);
+        keepSelection(() => {
+            deletedHighlights.forEach(({ id }) => removeHighlightLocally(id));
+            loadedHighlights = [...savedHighlights, ...loadedHighlights.filter(({ id }) => !savedIds.has(id))];
+            editedHighlights.forEach(updateHighlightMarkMetadata);
+            applyHighlightsToDOM(newHighlights);
+            if (newHighlights.length + deletedHighlights.length > 0) refreshSearchMatches();
+        });
         renderBulkTagSuggestions();
     } catch (error) {
         console.error('Failed to load highlights:', error);
@@ -1265,20 +1269,29 @@ function resolveHighlightOffsets(index, highlight) {
     return null;
 }
 
-// Runs `wrap`, which marks text in `index`, without changing what is selected: moving a text
-// node into a mark pushes the ends of a selection out of it, maybe while the reader is dragging.
-function keepSelection(index, wrap) {
+// Runs `change`, which marks or unmarks text, without changing what is selected: moving text
+// nodes pushes the ends of a selection out of them, maybe while the reader is dragging.
+function keepSelection(change) {
     const selection = window.getSelection();
     const getEnds = () => [[selection.anchorNode, selection.anchorOffset], [selection.focusNode, selection.focusOffset]];
     const ends = getEnds();
-    wrap();
+    if (!ends.some(([node]) => node?.nodeType === Node.TEXT_NODE)) return change();
 
+    const content = document.getElementById('chapterContent');
+    const index = buildTextIndex(content);
+    const positions = ends.map(([node, offset]) => {
+        const entry = index.find(entry => entry.node === node);
+        return entry && { offset: entry.start + offset, isNodeStart: offset === 0 };
+    });
+    change();
+
+    const changedIndex = buildTextIndex(content);
     const movedEnds = getEnds();
-    const keptEnds = ends.map(([node, offset], end) => {
-        let i = index.findIndex(entry => entry.node === node);
-        if (i === -1) return movedEnds[end]; // not in the chapter's text
-        while (offset > index[i].node.length) offset -= index[i++].node.length; // it was split
-        return [index[i].node, offset];
+    const keptEnds = positions.map((position, end) => {
+        const entry = position && changedIndex.find(({ node, start }) => position.isNodeStart
+            ? start === position.offset && node.length > 0
+            : position.offset <= start + node.length);
+        return entry ? [entry.node, position.offset - entry.start] : movedEnds[end];
     });
     const isMoved = keptEnds.some(([node, offset], end) => node !== movedEnds[end][0] || offset !== movedEnds[end][1]);
     if (isMoved) selection.setBaseAndExtent(...keptEnds[0], ...keptEnds[1]);
@@ -1289,10 +1302,7 @@ function keepSelection(index, wrap) {
 function applyHighlightsToDOM(highlights) {
     if (highlights.length === 0) return;
     const index = buildTextIndex(document.getElementById('chapterContent'));
-    keepSelection(index, () => markHighlights(index, highlights));
-}
 
-function markHighlights(index, highlights) {
     for (const highlight of highlights) {
         const offsets = resolveHighlightOffsets(index, highlight);
         if (!offsets) continue;

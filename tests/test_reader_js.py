@@ -81,13 +81,14 @@ function restore(paragraphs, highlights) {
 FAKE_PROGRESS_PAGE = """
 const READER = { root: '', chapterIndex: 0 }, bookId = 'b', chapterIndex = 0;
 let totalChapters = 1;
-let highlightChanges = 0;
+globalThis.Node = { TEXT_NODE: 3 };
+let changedHighlightIds = new Set();
 let scrollRestored = true, lastSavedProgress = null, inFlightSave = null, timesHidden = 0;
 let position = 0.1, beaconAccepts = true;
 const UNCACHED = { cache: 'no-store' };
 let LIVE_TOC_SECTIONS = 1, sectionOffsetsStale = true, activeInlineEditor = null, notesPending = false, highlightsReady = Promise.resolve();
 const sectionWeights = null;
-globalThis.document = { visibilityState: 'visible' };
+globalThis.document = { visibilityState: 'visible', getElementById: () => null };
 const hide = () => { document.visibilityState = 'hidden'; saveHiddenPage(); };
 const show = () => { document.visibilityState = 'visible'; saveHiddenPage(); };
 const sent = [], requests = [];
@@ -275,7 +276,7 @@ const growTo = height => { main.scrollHeight = height; };
 const document = { getElementById: () => main, visibilityState: 'visible' };
 const window = {
     location: { hash: '', search: '', href: 'https://host/x/read/b%20k/0?search=a#s' },
-    addEventListener: (type, f) => main.addEventListener(type, f), removeEventListener: (type, f) => main.removeEventListener(type, f),
+    getSelection: () => ({}), addEventListener: (type, f) => main.addEventListener(type, f), removeEventListener: (type, f) => main.removeEventListener(type, f),
 };
 const updateReadingProgress = () => {};
 let scrollRatio = null, resizing = false, frames = [];
@@ -879,15 +880,14 @@ MAKING_HIGHLIGHTS = f"""{HIGHLIGHTS};
 
 
 @pytest.mark.parametrize("answers", [
-    # The first answer may be from before it was made, so they are requested again.
-    "await created(1); await asked(0, old, made); await asked(2, old, made)",
-    "await created(1); await asked(0, old); await asked(2, old, made)",
+    "await created(1); await asked(0, old, made)",
+    "await created(1); await asked(0, old)",  # from before it was made
     "await asked(0, old, made); await created(1)",
 ])
 def test_a_highlight_made_while_loading_is_shown_once(answers):
     steps = f"{MAKING_HIGHLIGHTS}; loadHighlights(); await load(); create(); {answers}"
-    assert open_chapter(steps, "[marks.map(m => m[0]).sort(), loadedHighlights.map(h => h.id).sort()]") \
-        == [["made", "old"], ["made", "old"]]
+    assert open_chapter(steps, "[marks.map(m => m[0]).sort(), loadedHighlights.map(h => h.id), sent.length]") \
+        == [["made", "old"], ["old", "made"], 2]
 
 
 # "made" is created (request 0) before load and its note is saved around the request for all.
@@ -895,12 +895,11 @@ def test_a_highlight_made_while_loading_is_shown_once(answers):
     # Its save is confirmed after the list that has it, or that is from before it.
     ("saveInlineNoteToServer('made', 'n'); await load(); await asked(2, { ...made, note: 'n' }); seen.push(note()); await noted(1, 'n')", ["n"]),
     ("saveInlineNoteToServer('made', 'n'); await load(); await asked(2, made); seen.push(note()); await noted(1, 'n')", [""]),
-    # Confirmed first: an old list is not used,
-    ("saveInlineNoteToServer('made', 'n'); await load(); await noted(1, 'n'); await asked(2, made); seen.push(note()); await asked(3, { ...made, note: 'n' })", ["n"]),
-    ("await load(); saveInlineNoteToServer('made', 'n'); await noted(2, 'n'); await asked(1, made); seen.push(note()); await asked(3, { ...made, note: 'n' })", ["n"]),
-    # nor does an earlier save hide a later one that is still to be confirmed.
-    ("""await load(); saveInlineNoteToServer('made', 'first'); await noted(2, 'first'); saveInlineNoteToServer('made', 'n');
-        await asked(1, made); await asked(4, { ...made, note: 'n' }); seen.push(note()); await noted(3, 'n')""", ["n"]),
+    # Confirmed first: the list may be from before that,
+    ("await load(); saveInlineNoteToServer('made', 'n'); await noted(2, 'n'); await asked(1, made); seen.push(note())", ["n"]),
+    ("await load(); saveInlineNoteToServer('made', 'n'); await noted(2, 'n'); await asked(1); seen.push(note())", ["n"]),
+    # unless it was already asked for.
+    ("saveInlineNoteToServer('made', 'old'); await noted(1, 'old'); await load(); await asked(2, { ...made, note: 'n' }); seen.push(note())", ["n"]),
 ])
 def test_a_note_saved_while_highlights_load_is_kept(answers, seen):
     # Editing it again starts from this note, and closing the editor saves that.
@@ -940,29 +939,54 @@ def test_loaded_highlights_keep_the_servers_order():
     assert open_chapter(steps, "loadedHighlights.map(h => h.id)") == ["old", "made", "later"]
 
 
+def test_a_highlight_deleted_elsewhere_while_highlights_load_is_removed():
+    # It could still be edited, but no longer saved.
+    steps = f"""{MAKING_HIGHLIGHTS}; const removed = []; Object.assign(globalThis, {{
+            removeInlineNote() {{}}, unwrapHighlightMarks: id => removed.push(id),
+            selectedHighlightIds: new Set(), currentHighlightId: null, updateBulkHighlightToolbar() {{}} }});
+        loadHighlights(); create(); await created(0); await load(); await asked(1, old)"""
+    assert open_chapter(steps, "[loadedHighlights.map(h => h.id), removed]") == [["old"], ["made"]]
+
+
+def test_fetched_highlights_are_shown_whatever_changed_meanwhile():
+    # And without another request, which could fail.
+    steps = f"{MAKING_HIGHLIGHTS}; loadHighlights(); await load(); create(); await created(1); await asked(0, {{ id: 'old', note: 'long' }})"
+    assert open_chapter(steps, "[marks, sent.length]") == [[["made"], ["old", "long", []]], 2]
+
+
 # "one two" and "three" are two text nodes; highlights are given as [start, end] in "one twothree".
+# `joined` also merges and splits all text again, as refreshing search matches in spans does.
+@pytest.mark.parametrize("joined", [False, True])
 @pytest.mark.parametrize("ends, highlights, selected", [
     ([[0, 0], [0, 7]], [[0, 3]], [["one", 0], [" two", 4]]),  # from its start, past the highlight
     ([[0, 7], [0, 0]], [[0, 3]], [[" two", 4], ["one", 0]]),  # dragged backwards
     ([[0, 1], [1, 4]], [[2, 9]], [["on", 1], ["ree", 2]]),
     ([[0, 5], [1, 5]], [[0, 7], [4, 6], [7, 12]], [["tw", 1], ["three", 5]]),  # overlapping ones
-    ([[1, 1], [1, 3]], [[0, 3]], None),  # elsewhere: left alone
+    ([[1, 0], [1, 5]], [[0, 7], [7, 12]], [["three", 0], ["three", 5]]),  # not from the end of "one two"
 ])
-def test_highlights_shown_while_selecting_do_not_change_the_selection(ends, highlights, selected):
-    steps = f"""const {{ index }} = chapter(['one two', 'three']); let set = null;
+def test_highlights_shown_while_selecting_do_not_change_the_selection(ends, highlights, selected, joined):
+    steps = f"""let {{ index }} = chapter(['one two', 'three']); let set = null;
+        index.forEach(({{ node }}) => {{ node.nodeType = 3; }});
         const [anchor, focus] = {json.dumps(ends)}.map(([i, offset]) => [index[i].node, offset]);
         const selection = {{ anchorNode: anchor[0], anchorOffset: anchor[1], focusNode: focus[0], focusOffset: focus[1],
             setBaseAndExtent: (a, i, f, j) => {{ set = [[a.data, i], [f.data, j]]; }} }};
         globalThis.window = {{ getSelection: () => selection }};
-        keepSelection(index, () => {{
+        globalThis.buildTextIndex = () => index;
+        keepSelection(() => {{
             for (const [start, end] of {json.dumps(highlights)}) wrapIndexedText(index, start, end, () => new Element('i'));
-            // As browsers do for ends in a moved text node
-            for (const end of ['anchor', 'focus']) {{
-                const node = selection[end + 'Node'], parent = node.parentNode;
-                if (parent.name === 'i') {{ selection[end + 'Node'] = parent.parentNode; selection[end + 'Offset'] = 0; }}
-            }}
+            if ({json.dumps(joined)}) index = index.map(({{ node, start }}) => ({{ node: new Text(node.data, null), start }}));
+            Object.assign(selection, {{ anchorNode: {{}}, anchorOffset: 0, focusNode: {{}}, focusOffset: 0 }}); // moved out of their nodes
         }})"""
     assert run_js(f"(() => {{ {steps}; return set; }})()") == selected
+
+
+@pytest.mark.parametrize("node", ["null", "{ nodeType: 1 }", "{ nodeType: 3 }"])
+def test_selections_outside_the_text_are_left_alone(node):
+    # None, e.g. in an open note's editor, or in a shown note.
+    steps = f"""let changed = 0; const node = {node}; globalThis.buildTextIndex = () => [];
+        globalThis.window = {{ getSelection: () => ({{ anchorNode: node, anchorOffset: 1, focusNode: node, focusOffset: 1 }}) }};
+        keepSelection(() => {{ changed++; }})"""
+    assert run_js(f"(() => {{ {steps}; return changed; }})()") == 1
 
 
 def test_a_late_confirmation_of_a_highlight_does_not_undo_its_note():
@@ -975,7 +999,7 @@ def test_a_highlight_removed_while_highlights_load_stays_away():
     steps = f"""{MAKING_HIGHLIGHTS}; Object.assign(globalThis, {{ removeInlineNote() {{}}, unwrapHighlightMarks() {{}},
             selectedHighlightIds: new Set(), currentHighlightId: null, updateBulkHighlightToolbar() {{}} }});
         loadHighlights(); create(); await created(0); await load(); removeHighlightLocally('made');
-        await asked(1, old, made); await asked(2, old)"""
+        await asked(1, old, made)"""
     assert open_chapter(steps, "[loadedHighlights.map(h => h.id), marks.map(m => m[0])]") == [["old"], ["made", "old"]]
 
 
