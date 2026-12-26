@@ -248,9 +248,20 @@ function setupTocScrollSpy() {
         }
     }
 
+    function scheduleUpdate() {
+        if (!ticking) {
+            ticking = true;
+            requestAnimationFrame(update);
+        }
+    }
+
     // Anchors move when typography, images, notes or the window resize the chapter, and
-    // when the search results above it resize the container around both.
-    const resizeObserver = new ResizeObserver(() => { sectionOffsetsStale = true; });
+    // when the search results above it resize the container around both. A resize that also
+    // scrolls is only seen here after the scroll's update, so that has to be repeated.
+    const resizeObserver = new ResizeObserver(() => {
+        sectionOffsetsStale = true;
+        if (sections) scheduleUpdate();
+    });
     const content = document.getElementById('chapterContent');
     [main, content.parentElement, content].forEach(el => resizeObserver.observe(el));
     // Switching notes can move them too without changing the chapter's height
@@ -266,12 +277,7 @@ function setupTocScrollSpy() {
         }
     }
 
-    main.addEventListener('scroll', () => {
-        if (!ticking) {
-            ticking = true;
-            requestAnimationFrame(update);
-        }
-    }, { passive: true });
+    main.addEventListener('scroll', scheduleUpdate, { passive: true });
 }
 setupTocScrollSpy();
 

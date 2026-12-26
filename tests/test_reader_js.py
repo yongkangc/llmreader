@@ -426,6 +426,21 @@ def test_scroll_spy_follows_anchors_moved_by_typography():
     assert open_chapter(steps, "seen") == ["a", "b", "a", "b"]
 
 
+def test_scroll_spy_checks_again_after_a_resize_that_also_scrolled():
+    # A note above "b" is removed at the end of the chapter. The browser scrolls up and runs
+    # that frame before it reports the resize.
+    steps = f"""{SECTIONS}; const seen = [scrollTo(480)];
+        tops.b -= 100; seen.push(scrollTo(380));
+        observed.get(container)(); observed.get(content)(); const scheduled = frames.length;
+        nextFrame(); seen.push(active)"""
+    assert open_chapter(steps, "[seen, scheduled, frames.length]") == [["b", "a", "b"], 1, 0]
+
+
+def test_resizes_before_any_scroll_do_not_measure_sections():
+    steps = f"{SECTIONS}; observed.get(content)(); const scheduled = frames.length; nextFrame()"
+    assert open_chapter(steps, "[scheduled, active ?? null]") == [0, None]
+
+
 def test_resize_before_any_scroll_event_keeps_the_restored_position():
     steps = "restoreScrollPosition(null); await settled(); keepPositionOnResize(); await load(); nextFrame(); nextFrame()"
     assert open_chapter(steps, "main.scrollTop") == 200
