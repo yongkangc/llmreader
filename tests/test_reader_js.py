@@ -10,13 +10,13 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[1] / "static" / "reader-page.js"
 FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "findActiveSection",
              "progressPayload", "saveProgress", "saveReopenedPage", "scrollToPercent",
-             "canRestoreBeforeLoad", "loadSavedProgress", "scrollSettled", "getScrollLayout", "expectOwnMovement", "trackEditorMovement", "yieldToScrollingWhileEditing", "yieldToScrolling", "openLink", "isSavedHere",
+             "isFreshPage", "canRestoreBeforeLoad", "loadSavedProgress", "scrollSettled", "getScrollLayout", "expectOwnMovement", "trackEditorMovement", "yieldToScrollingWhileEditing", "yieldToScrolling", "openLink", "isSavedHere",
              "editorClosed", "restoreSavedPosition", "restoreScrollPosition",
              "trackScrollRatio", "keepPositionOnResize", "cameFromOutsideBook", "findLinkJump",
              "setupTocScrollSpy", "collectSearchRuns", "highlightInChapter",
              "clearInChapterHighlights", "markCurrentMatch", "refreshSearchMatches",
              "openInlineEditor", "closeInlineEditor", "saveNoteDraft", "saveInlineNoteToServer", "showNoteStatus",
-             "saveDraftsOnLeaving", "applyBulkTags", "lowercaseWithOffsets", "canScrollTo",
+             "saveDraftsOnLeaving", "refreshNotes", "showRefreshedNote", "applyBulkTags", "lowercaseWithOffsets", "canScrollTo",
              "scrollToCurrentMatch", "startReaderJump", "jumpToAnchor", "scrollToAnchor",
              "performSearch", "restoreSearch", "decodeEscapes", "findAnchorTarget", "findAndGo",
              "loadHighlights", "jumpToLinkedHighlight", "jumpToLinkedAnchor", "createHighlightInstant", "upsertLoadedHighlight", "findHighlightById",
@@ -83,7 +83,7 @@ FAKE_PROGRESS_PAGE = """
 const READER = { root: '', savedProgress: { chapter_index: 0, scroll_percent: 0.2 }, chapterIndex: 0 }, bookId = 'b', chapterIndex = 0, totalChapters = 1;
 let scrollRestored = true, lastSavedProgress = null, inFlightSave = null;
 let position = 0.1, beaconAccepts = true;
-const noteDrafts = new Map(), savingNotes = new Set();
+const noteDrafts = new Map(), savingNotes = new Set(), editedNotes = new Set();
 let editorLayout = null, sectionOffsetsStale = true, activeInlineEditor = null, editorWaiters = [], latestJump = null, supersedeOpening;
 const openingSuperseded = new Promise(resolve => { supersedeOpening = resolve; });
 const sent = [], requests = [];
@@ -425,14 +425,15 @@ NOTE = """
     globalThis.autoGrowTextarea = globalThis.saveInlineNoteToServer = () => {};
     globalThis.inlineNoteSaveTimers = {};
     const makeNote = (id = 'h') => {
-        const classes = new Set(), handlers = {};
+        const classes = new Set(), handlers = {}, label = { dataset: {} };
         const parts = {
             value: '', focus() {}, removeEventListener() {},
             addEventListener(type, f) { handlers[type] = f; },
         };
         return {
             classList: { add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c) },
-            dataset: { forHighlight: id }, querySelector: () => parts,
+            label,
+            dataset: { forHighlight: id }, querySelector: selector => selector === '.inline-note-label' ? label : parts,
             press: () => handlers.keydown({ key: 'ArrowDown' }), type: () => handlers.input(),
             scrollIntoView() { main.scrollTop += revealBy; }, // the scroll event comes later
         };
@@ -782,14 +783,14 @@ def test_editing_a_note_does_not_block_saving_for_good_on_a_link(target, jump):
 
 
 # `edit` types, and `answer(i, ok)` responds to the i-th write. The server's copy is `server`.
-WRITES = f"""{NOTE}; const writes = [], answers = [], record = {{ id: 'h', note: 'old', tags: [] }};
+WRITES = f"""{NOTE}; const writes = [], kept = [], answers = [], record = {{ id: 'h', note: 'old', tags: [] }};
     let server = 'old', removed = false;
     globalThis.saveInlineNoteToServer = saveNoteForReal;
     globalThis.updateHighlightMarkMetadata = globalThis.renderBulkTagSuggestions = () => {{}};
     globalThis.findHighlightById = id => id === record.id ? record : undefined;
     globalThis.fetch = (url, {{ body, keepalive }}) => {{
         const text = JSON.parse(body).note;
-        writes.push(keepalive ? [text, 'leaving'] : text);
+        writes.push(text); kept.push(keepalive);
         return new Promise((resolve, reject) => answers.push(async ok => {{
             if (ok) server = text;
             if (ok === null) reject(new Error('offline'));
@@ -801,7 +802,7 @@ WRITES = f"""{NOTE}; const writes = [], answers = [], record = {{ id: 'h', note:
     note.remove = () => {{ removed = true; }};
     const open = () => openInlineEditor(note, 'h'), close = () => closeInlineEditor(note, true);
     const edit = text => {{ note.querySelector().value = text; note.type(); }};
-    const status = () => note.dataset.saveStatus"""
+    const status = () => note.label.dataset.saveStatus"""
 
 
 def write_notes(steps: str, result: str):
@@ -857,9 +858,68 @@ def test_a_note_changed_while_saving_is_saved_after_that(ok):
 
 
 def test_leaving_the_page_saves_what_is_not_saved_yet():
-    steps = "open(); edit('a'); saveNoteDraft('h'); edit('ab'); saveDraftsOnLeaving()"
-    assert write_notes(steps, "writes") == ["a", ["ab", "leaving"]]
+    # The browser finishes the request after the page is gone.
+    assert write_notes("open(); edit('a'); saveDraftsOnLeaving()", "[writes, kept]") == [["a"], [True]]
+    assert write_notes("open(); edit('a'); saveNoteDraft('h'); await answer(0, null); saveDraftsOnLeaving()", "writes") \
+        == ["a", "a"]
     assert write_notes("open(); close(); saveDraftsOnLeaving()", "writes") == []
+
+
+def test_leaving_the_page_while_a_note_is_saved_sends_nothing_that_could_be_overtaken():
+    steps = "open(); edit('a'); saveNoteDraft('h'); edit('ab'); saveDraftsOnLeaving()"
+    assert write_notes(steps, "[writes, kept]") == [["a"], [True]]
+    # Staying after all (or coming back to this page), the rest follows in order.
+    assert write_notes(f"{steps}; await answer(0); await answer(1)", "[writes, server, status()]") \
+        == [["a", "ab"], "ab", "Saved"]
+
+
+def test_notes_too_long_to_outlive_the_page_are_still_saved():
+    # Browsers refuse keepalive requests over 64 KB.
+    assert write_notes("open(); edit('é'.repeat(70000)); close()", "kept") == [False]
+
+
+def test_the_save_status_is_rendered_by_the_element_that_has_it():
+    # attr() only sees the attributes of the element the text is generated for.
+    css = SCRIPT.with_suffix(".css").read_text(encoding="utf-8")
+    assert re.findall(r"([^{}]*?)\s*\{[^}]*attr\(data-save-status\)", css) \
+        == ["\n.inline-note .inline-note-label[data-save-status]::after"]
+
+
+# The page was rendered with 'old' while the save of 'new' was on its way.
+REFRESH = """READER.highlights = [record];
+    globalThis.updateInlineNote = (id, text) => shown.push(text);
+    const shown = [], reads = [], save = globalThis.fetch;
+    globalThis.fetch = (url, options) => options ? save(url, options)
+        : new Promise((resolve, reject) => reads.push({ resolve, reject }));
+    const arrive = async (note = 'new') => {
+        reads[0].resolve({ json: async () => ({ highlights: [{ id: 'h', note }, { id: 'other', note: 'x' }] }) });
+        await settled();
+    }"""
+
+
+@pytest.mark.parametrize("setup", ["navigationType = 'reload'", "navigationType = 'back_forward'",
+                                   "document.wasDiscarded = true", "document.referrer = window.location.href"])
+def test_a_note_saved_while_the_page_was_rendered_is_shown(setup):
+    steps = f"{REFRESH}; {setup}; refreshNotes(); await settled(); const early = reads.length; await load()"
+    assert write_notes(f"{steps}; await arrive()", "[early, shown, record.note, writes]") == [0, ["new"], "new", []]
+    assert write_notes(f"{steps}; await arrive('old')", "shown") == []
+    assert write_notes(f"{steps}; reads[0].reject(new Error('offline')); await settled()", "record.note") == "old"
+
+
+def test_opening_a_book_does_not_ask_for_notes_again():
+    assert write_notes(f"{REFRESH}; refreshNotes(); await load()", "reads.length") == 0
+
+
+def test_a_refreshed_note_that_is_already_open_can_be_edited_from_its_new_text():
+    steps = f"{REFRESH}; navigationType = 'reload'; refreshNotes(); await load(); open(); await arrive()"
+    assert write_notes(steps, "[note.querySelector().value, shown]") == ["new", []]
+    assert write_notes(f"{steps}; close()", "writes") == []
+
+
+@pytest.mark.parametrize("edits", ["open(); edit('mine')", "open(); edit('mine'); close(); await answer(0)"])
+def test_refreshing_notes_does_not_undo_edits_made_meanwhile(edits):
+    steps = f"{REFRESH}; navigationType = 'reload'; refreshNotes(); await load(); {edits}; await arrive()"
+    assert write_notes(steps, "[note.querySelector().value, shown]") == ["mine", []]
 
 
 def test_a_highlight_deleted_while_its_note_is_saved_stays_deleted():

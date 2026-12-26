@@ -365,10 +365,10 @@ mark.highlight.has-note::after {
     width: 10px;
     height: 10px;
 }
-.inline-note[data-save-status] .inline-note-label::after {
+.inline-note .inline-note-label[data-save-status]::after {
     content: "· " attr(data-save-status);
 }
-.inline-note[data-save-status="Not saved"] .inline-note-label::after {
+.inline-note .inline-note-label[data-save-status="Not saved"]::after {
     color: var(--accent-error);
 }
 .inline-note .inline-note-text {

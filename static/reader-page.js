@@ -1003,6 +1003,33 @@ async function loadHighlights() {
     }
 }
 
+// The page can be rendered before the outgoing one's last note save arrives, so then ask
+// for the notes again after load. Notes edited here are newer than the response.
+async function refreshNotes() {
+    if (isFreshPage() || READER.highlights.length === 0) return;
+    await pageLoaded;
+    try {
+        const response = await fetch(`${READER.root}/api/books/${bookId}/highlights?chapter_index=${chapterIndex}`);
+        (await response.json()).highlights.forEach(({ id, note }) => {
+            const highlight = findHighlightById(id);
+            if (!highlight || editedNotes.has(id) || highlight.note === (note || '')) return;
+            highlight.note = note || '';
+            updateHighlightMarkMetadata(highlight);
+            showRefreshedNote(id, highlight.note);
+        });
+    } catch (error) {
+        console.error('Failed to refresh notes:', error);
+    }
+}
+
+function showRefreshedNote(highlightId, noteText) {
+    if (activeInlineEditor?.dataset.forHighlight !== highlightId) return updateInlineNote(highlightId, noteText);
+    // Opened but not edited yet
+    const textarea = activeInlineEditor.querySelector('.inline-note-textarea');
+    textarea.value = noteText;
+    autoGrowTextarea(textarea);
+}
+
 // Scroll to a highlight if the URL hash contains a highlight ID
 function scrollToHighlightFromHash() {
     const hash = window.location.hash;
@@ -1482,6 +1509,7 @@ const editorWaiters = []; // called once it is closed
 let editorLayout = null;
 let inlineNoteSaveTimers = {}; // debounce timers per highlight
 const noteDrafts = new Map(); // edited note texts the server hasn't confirmed, by highlight
+const editedNotes = new Set(); // highlights whose note was edited on this page
 const savingNotes = new Set(); // highlights whose draft is being saved
 
 function insertAfterBlock(mark, el) {
@@ -1564,6 +1592,7 @@ function openInlineEditor(noteEl, highlightId) {
 
     // Auto-save on input with debounce
     textarea._inputHandler = () => {
+        editedNotes.add(highlightId);
         noteDrafts.set(highlightId, textarea.value.trim());
         expectOwnMovement();
         autoGrowTextarea(textarea);
@@ -1657,16 +1686,16 @@ async function saveNoteDraft(highlightId) {
 }
 
 // Once the server confirms the text it is no longer a draft.
-async function saveInlineNoteToServer(highlightId, noteText, keepalive = false) {
+async function saveInlineNoteToServer(highlightId, noteText) {
     showNoteStatus(highlightId, 'Saving…');
+    const body = JSON.stringify({ note: noteText });
     let saved = false;
     try {
         const response = await fetch(`${READER.root}/api/highlights/${highlightId}`, {
             method: 'PUT',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ note: noteText }),
-            keepalive,
-            signal: AbortSignal.timeout?.(15000) // a stalled request must not hold up later saves
+            body,
+            keepalive: body.length < 15000 // finish even when leaving the page; limited to 64 KB
         });
         saved = (await response.json()).success === true;
     } catch (error) {
@@ -1689,17 +1718,18 @@ function showNoteStatus(highlightId, status) {
     const noteEl = document.querySelector(`.inline-note[data-for-highlight="${highlightId}"]`);
     if (!noteEl) return;
 
-    noteEl.dataset.saveStatus = status;
+    const label = noteEl.querySelector('.inline-note-label');
+    label.dataset.saveStatus = status;
     if (status !== 'Saved') return;
     if (!findHighlightById(highlightId)?.note && !noteEl.classList.contains('editing')) noteEl.remove();
     setTimeout(() => {
-        if (noteEl.dataset.saveStatus === 'Saved') delete noteEl.dataset.saveStatus;
+        if (label.dataset.saveStatus === 'Saved') delete label.dataset.saveStatus;
     }, 1500);
 }
 
-// Leaving the page may cancel a request under way, and there is no time to wait for it
+// A note being saved right now isn't sent again: the two could arrive in either order
 function saveDraftsOnLeaving() {
-    noteDrafts.forEach((noteText, highlightId) => saveInlineNoteToServer(highlightId, noteText, true));
+    noteDrafts.forEach((noteText, highlightId) => saveNoteDraft(highlightId));
 }
 window.addEventListener('pagehide', saveDraftsOnLeaving);
 
@@ -1898,6 +1928,7 @@ document.addEventListener('touchend', handleOutsideInteraction);
 
 // The chapter is already parsed here, so don't wait for images to show highlights.
 const highlightsReady = loadHighlights();
+refreshNotes();
 // Jumping to one does wait: images above it would shift the target.
 async function jumpToLinkedHighlight() {
     await pageLoaded;
@@ -1979,14 +2010,20 @@ function cameFromOutsideBook() {
     return bookUrl(document.referrer) !== bookUrl(window.location.href);
 }
 
+// Whether nothing this page shows could still have been on its way to the server from
+// another page of this book when it was rendered.
+function isFreshPage() {
+    const navigation = performance.getEntriesByType('navigation')[0];
+    return navigation?.type === 'navigate' && !document.wasDiscarded && cameFromOutsideBook();
+}
+
 // Usually the position is restored after load, and asked from the server: coming from
 // this book (or a reload of it, or going back) the page can be rendered before the
 // outgoing one's last save arrives. Opening a book from elsewhere the rendered position
 // is current, and without media that is still to change the chapter's height it can be
 // used right away.
 function canRestoreBeforeLoad() {
-    const navigation = performance.getEntriesByType('navigation')[0];
-    return navigation?.type === 'navigate' && !document.wasDiscarded && cameFromOutsideBook() &&
+    return isFreshPage() &&
         !document.getElementById('chapterContent').querySelector('img, image, picture, video, iframe, object, embed');
 }
 
