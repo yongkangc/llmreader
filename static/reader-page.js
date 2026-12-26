@@ -253,6 +253,8 @@ function setupTocScrollSpy() {
     const resizeObserver = new ResizeObserver(() => { sectionOffsetsStale = true; });
     const content = document.getElementById('chapterContent');
     [main, content.parentElement, content].forEach(el => resizeObserver.observe(el));
+    // Switching notes can move them too without changing the chapter's height
+    content.addEventListener('focusin', () => { sectionOffsetsStale = true; });
 
     function revealLinkIfHidden(link) {
         const sidebar = document.getElementById('sidebar');
@@ -985,6 +987,20 @@ function createContentTextWalker(content) {
     });
 }
 
+// The chapter's current highlights. `timeout` (ms) gives up on a stalled request.
+async function fetchHighlights(timeout) {
+    const controller = new AbortController();
+    const timer = timeout && setTimeout(() => controller.abort(), timeout);
+    try {
+        const url = `${READER.root}/api/books/${bookId}/highlights?chapter_index=${chapterIndex}`;
+        const response = await fetch(url, { ...UNCACHED, signal: controller.signal });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return (await response.json()).highlights;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 // Show the chapter's highlights and notes. When the page's own copy can't be stale (see
 // canShowBeforeLoad) it is used right away; otherwise they are requested after load.
 async function loadHighlights() {
@@ -994,8 +1010,10 @@ async function loadHighlights() {
             await null; // let this script finish setting up first
         } else {
             await pageLoaded;
-            const response = await fetch(`${READER.root}/api/books/${bookId}/highlights?chapter_index=${chapterIndex}`, UNCACHED);
-            highlights = (await response.json()).highlights;
+            highlights = await fetchHighlights(5000).catch(error => {
+                console.error('Failed to load highlights, trying again:', error);
+                return fetchHighlights();
+            });
         }
 
         // Without those made on this page in the meantime, which are shown already
@@ -1495,7 +1513,6 @@ function hideNoteTooltip() {
 // Inline note management
 let activeInlineEditor = null; // track currently editing note
 let inlineNoteSaveTimers = {}; // debounce timers per highlight
-const noteEdits = new Map(); // the latest { text, saved } typed on this page, by highlight
 
 function insertAfterBlock(mark, el) {
     let blockParent = mark.parentElement;
@@ -1560,12 +1577,10 @@ function openInlineEditor(noteEl, highlightId) {
 
     noteEl.classList.add('editing');
     activeInlineEditor = noteEl;
-    // Switching notes can move sections between them without changing the chapter's height
-    sectionOffsetsStale = true;
 
     const textarea = noteEl.querySelector('.inline-note-textarea');
     const highlight = findHighlightById(highlightId);
-    textarea.value = noteEdits.get(highlightId)?.text ?? (highlight?.note || '');
+    textarea.value = highlight?.note || '';
     autoGrowTextarea(textarea);
     textarea.focus();
     // Place cursor at end
@@ -1577,7 +1592,6 @@ function openInlineEditor(noteEl, highlightId) {
 
     // Auto-save on input with debounce
     textarea._inputHandler = () => {
-        noteEdits.set(highlightId, { text: textarea.value.trim(), saved: false });
         autoGrowTextarea(textarea);
         debouncedSaveInlineNote(highlightId, textarea);
     };
@@ -1611,11 +1625,7 @@ function closeInlineEditor(noteEl, save) {
 
     const noteText = textarea.value.trim();
 
-    // A note that wasn't edited isn't written: it may be newer on the server by now
-    const edit = noteEdits.get(highlightId);
-    const isUnsaved = edit && !edit.saved;
-
-    if (save && noteText && isUnsaved) {
+    if (save && noteText) {
         // Fire final save
         saveInlineNoteToServer(highlightId, noteText);
     }
@@ -1625,7 +1635,7 @@ function closeInlineEditor(noteEl, save) {
 
     // If note is now empty, remove the inline note element
     if (!noteText) {
-        if (isUnsaved) saveInlineNoteToServer(highlightId, '');
+        saveInlineNoteToServer(highlightId, '');
         noteEl.remove();
         return;
     }
@@ -1664,7 +1674,6 @@ function debouncedSaveInlineNote(highlightId, textarea) {
 }
 
 async function saveInlineNoteToServer(highlightId, noteText) {
-    const edit = noteEdits.get(highlightId);
     try {
         const response = await fetch(`${READER.root}/api/highlights/${highlightId}`, {
             method: 'PUT',
@@ -1673,7 +1682,6 @@ async function saveInlineNoteToServer(highlightId, noteText) {
         });
         const result = await response.json();
         if (result.success) {
-            if (edit) edit.saved = true;
             const updated = upsertLoadedHighlight(result.highlight);
             updateHighlightMarkMetadata(updated);
         }
@@ -2035,16 +2043,21 @@ async function openLink(linkJump) {
 }
 
 async function restoreSavedPosition() {
-    let saved = READER.savedProgress;
+    let progress = READER.savedProgress;
     if (!canShowBeforeLoad()) {
         await pageLoaded;
-        saved = loadSavedProgress();
+        const request = loadSavedProgress();
+        yieldToScrolling(request);
+        progress = await Promise.race([request, openingSuperseded]);
     }
-    // Notes make the chapter longer, so its percentages mean nothing without them
-    const ready = Promise.all([saved, highlightsReady]);
-    yieldToScrolling(ready);
-    const [progress] = await Promise.race([ready, openingSuperseded.then(() => [])]);
-    if (!latestJump && isSavedHere(progress)) scrollToPercent(progress.scroll_percent);
+    if (latestJump || !isSavedHere(progress)) return;
+
+    // Notes make the chapter longer, so its percentages are off without them. But don't
+    // wait long if they are late.
+    const notesShown = Promise.race([highlightsReady, new Promise(resolve => setTimeout(resolve, 1000))]);
+    yieldToScrolling(notesShown);
+    await Promise.race([notesShown, openingSuperseded]);
+    if (!latestJump) scrollToPercent(progress.scroll_percent);
 }
 
 // Only restore if we're on the same chapter that was saved

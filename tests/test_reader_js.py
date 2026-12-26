@@ -15,10 +15,10 @@ FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "fin
              "trackScrollRatio", "keepPositionOnResize", "cameFromOutsideBook", "findLinkJump",
              "setupTocScrollSpy", "collectSearchRuns", "highlightInChapter",
              "clearInChapterHighlights", "markCurrentMatch", "refreshSearchMatches",
-             "openInlineEditor", "closeInlineEditor", "saveInlineNoteToServer", "lowercaseWithOffsets", "canScrollTo",
+             "openInlineEditor", "closeInlineEditor", "lowercaseWithOffsets", "canScrollTo",
              "scrollToCurrentMatch", "startReaderJump", "jumpToAnchor", "scrollToAnchor",
              "performSearch", "restoreSearch", "decodeEscapes", "findAnchorTarget", "findAndGo",
-             "loadHighlights", "jumpToLinkedHighlight", "jumpToLinkedAnchor", "createHighlightInstant", "upsertLoadedHighlight", "findHighlightById",
+             "loadHighlights", "fetchHighlights", "jumpToLinkedHighlight", "jumpToLinkedAnchor", "createHighlightInstant", "upsertLoadedHighlight", "findHighlightById",
              "removeHighlightLocally", "normalizeHighlightTags"]
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
@@ -82,7 +82,7 @@ FAKE_PROGRESS_PAGE = """
 const READER = { root: '', savedProgress: { chapter_index: 0, scroll_percent: 0.2 }, chapterIndex: 0 }, bookId = 'b', chapterIndex = 0, totalChapters = 1;
 let scrollRestored = true, lastSavedProgress = null, inFlightSave = null;
 let position = 0.1, beaconAccepts = true;
-const noteEdits = new Map(), UNCACHED = { cache: 'no-store' };
+const UNCACHED = { cache: 'no-store' };
 let sectionOffsetsStale = true, activeInlineEditor = null, latestJump = null, supersedeOpening;
 const openingSuperseded = new Promise(resolve => { supersedeOpening = resolve; });
 const sent = [], requests = [];
@@ -360,7 +360,9 @@ SECTIONS = """
         const observed = new Map();
         globalThis.ResizeObserver = class { constructor(f) { this.f = f; } observe(el) { observed.set(el, this.f); } };
         READER.chapterHref = 'c';
-        const container = {}, content = { parentElement: container }, tops = { a: 0, b: 500 };
+        const container = {}, content = {
+            parentElement: container, addEventListener: (type, f) => { document[`on${type}`] = f; },
+        }, tops = { a: 0, b: 500 };
         let active;
         const anchors = {};
         for (const id in tops) anchors[id] = { getBoundingClientRect: () => ({ top: tops[id] - main.scrollTop }) };
@@ -420,18 +422,17 @@ def test_temporary_end_of_a_loading_chapter_is_not_saved():
 
 NOTE = """
     globalThis.findHighlightById = () => ({ note: 'text' });
-    globalThis.autoGrowTextarea = globalThis.debouncedSaveInlineNote = () => {};
+    globalThis.autoGrowTextarea = globalThis.saveInlineNoteToServer = () => {};
     globalThis.inlineNoteSaveTimers = {};
     const makeNote = (id = 'h') => {
-        const classes = new Set(), handlers = {};
+        const classes = new Set();
         const parts = {
-            value: '', focus() {}, removeEventListener() {},
-            addEventListener(type, f) { handlers[type] = f; },
+            value: '', focus: () => document.onfocusin?.(), removeEventListener() {},
+            addEventListener() {},
         };
         return {
             classList: { add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c) },
-            dataset: { forHighlight: id }, querySelector: () => parts,
-            type: text => { parts.value = text; handlers.input(); },
+            dataset: { forHighlight: id }, querySelector: () => parts, scrollIntoView() {},
         };
     };
     const note = makeNote()"""
@@ -450,6 +451,19 @@ def test_the_position_is_restored_once_notes_have_their_final_height(first, seco
     assert open_chapter(steps, "[main.scrollTop, sent]") == [0, [["read"]]]
     assert open_chapter(f"{steps}; {second}; saveProgress(true)", "[main.scrollTop, sent]") \
         == [1400, [["read"], ["beacon", 0.7]]]
+
+
+def test_stalled_highlights_only_hold_the_saved_position_briefly():
+    steps = f"""{SLOW_NOTES}; const wait = setTimeout; globalThis.setTimeout = (f, ms) => wait(f, ms === 1000 ? 0 : ms);
+        restoreScrollPosition(null); await load(); await {POSITION}; await settled(); saveProgress(true)"""
+    assert open_chapter(steps, "[main.scrollTop, sent]") == [700, [["read"], ["beacon", 0.7]]]
+
+
+def test_stalled_highlights_do_not_delay_recording_another_chapter():
+    # Leaving right after the position arrived, which is in the previous chapter.
+    steps = f"""{SLOW_NOTES}; restoreScrollPosition(null); await load();
+        await respond(0, true, false, {{ chapter_index: 1, scroll_percent: 0.7 }}); saveProgress(true)"""
+    assert open_chapter(steps, "sent") == [["read"], ["beacon", 0]]
 
 
 def test_scrolling_away_from_stalled_highlights_allows_saving():
@@ -699,63 +713,6 @@ def test_picking_the_current_section_again_jumps_again(href, anchor):
     assert run_js(f"(async () => {{ {steps}; return [hash, jumps]; }})()") == [anchor, ["changed", "again"]]
 
 
-# `typed` types and `answer(i, ok)` responds to the i-th write. The server's copy is `server`.
-WRITES = f"""{NOTE}; const writes = [], answers = [], record = {{ id: 'h', note: 'old', tags: [] }};
-    let server = 'old', removed = false;
-    globalThis.updateHighlightMarkMetadata = () => {{}};
-    globalThis.loadedHighlights = [record];
-    globalThis.findHighlightById = id => loadedHighlights.find(h => h.id === id);
-    globalThis.fetch = (url, {{ body }}) => {{
-        const text = JSON.parse(body).note;
-        writes.push(text);
-        return new Promise((resolve, reject) => answers.push(async ok => {{
-            if (ok) server = text;
-            if (ok === null) reject(new Error('offline'));
-            else resolve({{ json: async () => ok ? {{ success: true, highlight: {{ id: 'h', note: text }} }} : {{ detail: 'no' }} }});
-            await settled();
-        }}));
-    }};
-    const answer = (i, ok = true) => answers[i](ok);
-    note.remove = () => {{ removed = true; }};
-    const open = () => openInlineEditor(note, 'h'), close = () => closeInlineEditor(note, true);
-    const autosave = () => saveInlineNoteToServer('h', note.querySelector().value);
-    const shown = () => note.querySelector().value"""
-
-
-def write_notes(steps: str, result: str):
-    return open_chapter(f"{WRITES}; {steps}", result)
-
-
-@pytest.mark.parametrize("steps, expected", [
-    ("", []),  # it may be newer on the server by now
-    ("note.type('new')", ["new"]),
-    ("note.type('')", [""]),
-    ("note.type('new'); autosave(); await answer(0)", ["new"]),
-    # The latest text is sent at once, even while an older one is being saved.
-    ("note.type('a'); autosave(); note.type('ab')", ["a", "ab"]),
-    ("note.type('a'); autosave(); note.type('ab'); await answer(0)", ["a", "ab"]),
-])
-def test_only_unsaved_note_edits_are_written_on_closing(steps, expected):
-    assert write_notes(f"open(); {steps}; close()", "writes") == expected
-
-
-def test_a_new_note_closed_without_typing_is_removed_but_not_written():
-    assert write_notes("record.note = ''; open(); close()", "[removed, writes]") == [True, []]
-
-
-@pytest.mark.parametrize("failure", ["false", "null"])
-def test_a_note_edit_that_failed_to_save_is_kept_and_saved_by_closing_it_again(failure):
-    steps = f"open(); note.type('new'); close(); await answer(0, {failure}); open(); const again = shown(); close()"
-    assert write_notes(steps, "[again, writes]") == ["new", ["new", "new"]]
-    assert write_notes(f"{steps}; await answer(1); open(); close()", "[server, writes.length]") == ["new", 2]
-
-
-@pytest.mark.parametrize("answers", ["", "await answer(0); await answer(1)", "await answer(1); await answer(0)"])
-def test_reopening_a_note_shows_the_latest_text_whatever_was_answered(answers):
-    steps = f"open(); note.type('a'); autosave(); note.type('ab'); close(); {answers}; open()"
-    assert write_notes(steps, "shown()") == "ab"
-
-
 # Read-aloud starts at a paragraph `top` px down that is taller than the window.
 READ_ALOUD = """
     main.getBoundingClientRect = () => ({{ top: 0, bottom: 100, height: 100 }});
@@ -841,7 +798,22 @@ def test_otherwise_all_highlights_are_requested_after_load(setup):
     assert open_chapter(steps, "[early, sent, marks]") == [[], [["read"]], []]
     assert open_chapter(f"{steps}; await listed({{ id: 'current', note: 'new' }})", "[marks, loadedHighlights.length]") \
         == [[["current", "new", []]], 1]
-    assert open_chapter(f"{steps}; await disconnect(0)", "marks") == []
+
+
+@pytest.mark.parametrize("failure", ["disconnect(0)", "respond(0, false)", "timeOut()"])
+def test_highlights_are_requested_once_more_if_that_fails_or_stalls(failure):
+    steps = f"""{HIGHLIGHTS}; navigationType = 'reload'; const wait = setTimeout, answer = globalThis.fetch;
+        let timeOut; globalThis.setTimeout = (f, ms) => ms === 5000 ? (timeOut = async () => {{ f(); await settled(); }}) : wait(f, ms);
+        globalThis.fetch = (url, options) => new Promise((resolve, reject) => {{
+            options.signal.addEventListener('abort', () => reject(new Error('aborted')));
+            answer(url, options).then(resolve, reject);
+        }});
+        loadHighlights(); await load(); await {failure}"""
+    assert open_chapter(steps, "[sent, marks]") == [[["read"], ["read"]], []]
+    # However long that takes, as it isn't given up on.
+    assert open_chapter(f"{steps}; await timeOut(); await respond(1, true, false, {{ highlights: [{{ id: 'late' }}] }})", "marks") \
+        == [["late", "", []]]
+    assert open_chapter(f"{steps}; await disconnect(1)", "[sent.length, marks]") == [2, []]
 
 
 # A highlight is created while the current ones are requested.
