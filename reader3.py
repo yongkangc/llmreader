@@ -17,6 +17,8 @@ from ebooklib import epub
 from pypdf import PdfReader
 from bs4 import BeautifulSoup, Comment
 
+import covers
+
 # --- Data structures ---
 
 @dataclass
@@ -685,7 +687,8 @@ def process_epub(epub_path: str, output_dir: str) -> Book:
     image_map = {} # Key: internal_path, Value: local_relative_path
 
     for item in book.get_items():
-        if item.get_type() == ebooklib.ITEM_IMAGE:
+        # ebooklib types the declared cover separately from other images.
+        if item.get_type() in (ebooklib.ITEM_IMAGE, ebooklib.ITEM_COVER):
             # Normalize filename
             original_fname = os.path.basename(item.get_name())
             # Sanitize filename for OS
@@ -772,6 +775,7 @@ def process_epub(epub_path: str, output_dir: str) -> Book:
         source_file=os.path.basename(epub_path),
         processed_at=datetime.now().isoformat()
     )
+    covers.ensure_local_cover(output_dir, final_book, declared=covers.declared_epub_cover(book))
 
     return final_book
 
@@ -813,15 +817,20 @@ def process_pdf(pdf_path: str, output_dir: str) -> Book:
     )
 
     sections = build_pdf_sections(reader, pages)
-    page_html, image_map = _html_pages_from_pdf(pdf_path, output_dir)
+    with covers.MUPDF_LOCK:
+        page_html, image_map = _html_pages_from_pdf(pdf_path, output_dir)
     sections = _attach_page_html_to_sections(sections, page_html)
-    return book_from_pdf_sections(sections, metadata, os.path.basename(pdf_path), images=image_map)
+    book = book_from_pdf_sections(sections, metadata, os.path.basename(pdf_path), images=image_map)
+    covers.ensure_local_cover(output_dir, book)
+    return book
 
 
 def save_to_pickle(book: Book, output_dir: str):
     p_path = os.path.join(output_dir, 'book.pkl')
-    with open(p_path, 'wb') as f:
+    # Atomic: other threads may be loading this book.
+    with open(p_path + '.tmp', 'wb') as f:
         pickle.dump(book, f)
+    os.replace(p_path + '.tmp', p_path)
     print(f"Saved structured data to {p_path}")
 
 

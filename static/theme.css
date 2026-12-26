@@ -234,52 +234,6 @@ body {
 }
 
 /* ============================================
-   COMMON MODAL STYLES
-   ============================================ */
-.modal {
-    display: none;
-    position: fixed;
-    inset: 0;
-    z-index: 1000;
-    background: rgba(0,0,0,0.4);
-    backdrop-filter: blur(4px);
-}
-.modal.show {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-}
-
-.modal-content {
-    background: var(--bg-card);
-    padding: 28px;
-    border-radius: var(--radius-lg);
-    max-width: 420px;
-    width: 90%;
-    box-shadow: 0 20px 25px -5px rgba(0,0,0,0.1), 0 8px 10px -6px rgba(0,0,0,0.1);
-}
-
-.modal-title {
-    font-size: 1.125rem;
-    font-weight: 600;
-    color: var(--text-primary);
-    margin-bottom: 4px;
-}
-
-.modal-subtitle {
-    font-size: 0.875rem;
-    color: var(--text-muted);
-    margin-bottom: 20px;
-}
-
-.modal-actions {
-    display: flex;
-    gap: 10px;
-    justify-content: flex-end;
-    margin-top: 20px;
-}
-
-/* ============================================
    UTILITY CLASSES
    ============================================ */
 .container {

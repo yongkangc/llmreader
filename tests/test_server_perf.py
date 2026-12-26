@@ -7,7 +7,6 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 
@@ -111,32 +110,6 @@ def test_highlight_cache_sees_external_writes_and_returns_copies(library):
     path.write_text(json.dumps({"b": {"highlights": []}}))
     os.utime(path, ns=(1, 2_000_000_000_000_000_000))
     assert server.load_highlights() == {"b": {"highlights": []}}
-
-
-def test_cover_thumbnail_is_generated_and_small(library):
-    client, tmp = library
-    folder = tmp / "c_data"
-    (folder / "images").mkdir(parents=True)
-    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 1600, 2400), False)
-    pix.clear_with(200)
-    pix.save(str(folder / "images" / "cover.png"))
-    make_book(folder, ["text"], images={"cover.png": "cover.png"})
-
-    summary = server.get_book_summary("c_data")
-    assert summary["cover_image"] == "/read/c_data/covers/cover.png"
-
-    resp = client.get("/read/c_data/covers/cover.png")
-    assert resp.status_code == 200
-    assert resp.headers["content-type"] == "image/jpeg"
-    thumb = pymupdf.Pixmap(resp.content)
-    assert thumb.width == server.COVER_THUMB_WIDTH
-    assert thumb.height == 600
-    assert (folder / "thumbs").is_dir()
-
-
-def test_cover_thumbnail_rejects_traversal(library):
-    client, _ = library
-    assert client.get("/read/..%2F..%2Fetc/covers/passwd").status_code == 404
 
 
 def test_sized_images_are_lazy_loaded_unsized_are_not():

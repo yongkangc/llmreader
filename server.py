@@ -4,13 +4,16 @@ import os
 from dotenv import load_dotenv
 load_dotenv()
 
+import asyncio
 import pickle
 import re
 import shutil
 import json
 import uuid
 import secrets
+import threading
 import time
+from contextlib import asynccontextmanager
 from functools import lru_cache
 from typing import Optional, Dict, List, Any
 from datetime import datetime
@@ -25,6 +28,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette._utils import get_route_path
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 
+import covers
 from reader3 import (
     Book,
     BookMetadata,
@@ -208,8 +212,14 @@ class PathPrefixMiddleware:
         await response(scope, receive, send)
 
 
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    threading.Thread(target=fill_missing_covers, name="cover-backfill", daemon=True).start()
+    yield
+
+
 # No auto-generated API docs: they would map every route for anyone signed in.
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 templates = Jinja2Templates(directory="templates")
 
 # Mount static files directory
@@ -316,8 +326,11 @@ HIGHLIGHTS_FILE = "highlights.json"
 # Reading progress storage
 PROGRESS_FILE = "reading_progress.json"
 
-# Library cover thumbnails: ~2x the 190px card width for sharp retina rendering
-COVER_THUMB_WIDTH = 400
+# Seconds between books when the startup backfill searches online
+COVER_LOOKUP_PAUSE = 2
+
+# How long an upload waits for an online cover before finishing without it
+UPLOAD_COVER_WAIT = 10
 
 # Most recently read, unfinished books shown on top of the library
 CONTINUE_READING_LIMIT = 4
@@ -725,23 +738,6 @@ async def logout(request: Request):
     return response
 
 
-def find_cover_image(book, book_id: str) -> str | None:
-    """Find cover image path for a book, returns URL path or None."""
-    # Look for common cover image patterns in the book's images dict
-    cover_patterns = ['cover.jpeg', 'cover.jpg', 'cover.png', 'Cover.jpeg', 'Cover.jpg', 'Cover.png']
-
-    for pattern in cover_patterns:
-        if pattern in book.images:
-            return f"/read/{book_id}/covers/{book.images[pattern]}"
-
-    # Also check for keys containing 'cover'
-    for key, value in book.images.items():
-        if 'cover' in key.lower():
-            return f"/read/{book_id}/covers/{value}"
-
-    return None
-
-
 # Library summaries keyed by folder -> (book.pkl mtime, summary). Lets the library
 # page skip unpickling every book, which also evicted the book being read from
 # load_book_cached's LRU on each library visit.
@@ -773,11 +769,10 @@ def get_book_summary(folder_name: str) -> Optional[Dict[str, Any]]:
     if not book:
         return None
     summary = {
-        "title": book.metadata.title,
-        "author": ", ".join(book.metadata.authors),
+        "title": covers.clean_title(book.metadata.title, book.source_file),
+        "author": covers.clean_author(book.metadata.authors),
         "chapters": len(book.spine),
         "tags": list(getattr(book.metadata, 'tags', [])),
-        "cover_image": find_cover_image(book, folder_name),
         "processed_at": getattr(book, 'processed_at', '2000-01-01'),
     }
     # Re-read mtime: load_book_cached may have rewritten a migrated pickle.
@@ -785,22 +780,42 @@ def get_book_summary(folder_name: str) -> Optional[Dict[str, Any]]:
     return summary
 
 
+def get_cover_url(folder_name: str) -> Optional[str]:
+    try:
+        version = int(os.path.getmtime(covers.cover_path(os.path.join(BOOKS_DIR, folder_name))))
+    except OSError:
+        return None
+    return f"/read/{folder_name}/cover.jpg?v={version}"
+
+
+def fill_missing_covers() -> None:
+    """Find covers for books imported before covers existed or via the CLI."""
+    for folder_name in list_book_folders():
+        folder = os.path.join(BOOKS_DIR, folder_name)
+        if os.path.exists(covers.cover_path(folder)) or covers.recently_missed(folder):
+            continue
+        # Uncached load: don't evict the books being read.
+        book = load_book_cached.__wrapped__(folder_name)
+        if book and not covers.ensure_local_cover(folder, book):
+            covers.ensure_online_cover(folder, book)
+            time.sleep(COVER_LOOKUP_PAUSE)
+
+
 @app.get("/", response_class=HTMLResponse)
 async def library_view(request: Request):
     """Lists all available processed books."""
     books = []
-    all_tags = set()
     progress_data = load_progress()
 
     for item in list_book_folders():
         summary = get_book_summary(item)
         if not summary:
             continue
-        all_tags.update(summary["tags"])
         book_progress = progress_data.get(item, {})
         books.append({
             "id": item,
             **summary,
+            "cover_image": get_cover_url(item),
             "progress": book_progress.get("percent_complete", 0),
             "last_chapter": book_progress.get("chapter_index", 0),
             "completed": book_progress.get("completed", False),
@@ -819,7 +834,6 @@ async def library_view(request: Request):
     return templates.TemplateResponse(request, "library.html", {
         "books": books,
         "continue_reading": continue_reading,
-        "all_tags": sorted(all_tags)
     })
 
 @app.get("/read/{book_id}", response_class=HTMLResponse)
@@ -828,46 +842,13 @@ async def redirect_to_first_chapter(book_id: str):
     return RedirectResponse(url=f"{BASE_PATH}/read/{book_id}/0", status_code=302)
 
 
-def _make_cover_thumbnail(src_path: str, thumb_path: str) -> None:
-    """Write a COVER_THUMB_WIDTH-wide JPEG of src_path (atomic)."""
-    import pymupdf
-
-    pix = pymupdf.Pixmap(src_path)
-    if pix.alpha:
-        pix = pymupdf.Pixmap(pix, 0)  # drop alpha; JPEG has none
-    if pix.colorspace and pix.colorspace.n not in (1, 3):
-        pix = pymupdf.Pixmap(pymupdf.csRGB, pix)  # e.g. CMYK covers
-    if pix.width > COVER_THUMB_WIDTH:
-        height = max(1, round(pix.height * COVER_THUMB_WIDTH / pix.width))
-        pix = pymupdf.Pixmap(pix, COVER_THUMB_WIDTH, height, None)
-    os.makedirs(os.path.dirname(thumb_path), exist_ok=True)
-    tmp_path = thumb_path + ".tmp"
-    with open(tmp_path, "wb") as f:
-        f.write(pix.tobytes("jpeg", jpg_quality=82))
-    os.replace(tmp_path, thumb_path)
-
-
-@app.get("/read/{book_id}/covers/{image_name:path}")
-async def serve_cover_thumbnail(book_id: str, image_name: str):
-    """
-    Library-sized cover (originals can be several MB). Generated once on first
-    request and stored next to the book; falls back to the original image.
-    """
-    safe_book_id = os.path.basename(book_id)
-    safe_image_name = os.path.basename(image_name)
-    src_path = os.path.join(BOOKS_DIR, safe_book_id, "images", safe_image_name)
-    if not os.path.exists(src_path):
-        raise HTTPException(status_code=404, detail="Image not found")
-
-    thumb_path = os.path.join(BOOKS_DIR, safe_book_id, "thumbs", f"{safe_image_name}.{COVER_THUMB_WIDTH}.jpg")
-    if not os.path.exists(thumb_path) or os.path.getmtime(thumb_path) < os.path.getmtime(src_path):
-        try:
-            await run_in_threadpool(_make_cover_thumbnail, src_path, thumb_path)
-        except Exception as e:
-            print(f"Cover thumbnail failed for {src_path}: {e}")
-            return FileResponse(src_path, headers={"Cache-Control": "private, max-age=86400"})
-
-    return FileResponse(thumb_path, media_type="image/jpeg",
+@app.get("/read/{book_id}/cover.jpg")
+async def serve_cover(book_id: str):
+    """Library cover, prepared by covers.py. URLs carry the file's mtime, so cache forever."""
+    path = covers.cover_path(os.path.join(BOOKS_DIR, os.path.basename(book_id)))
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="No cover")
+    return FileResponse(path, media_type="image/jpeg",
                         headers={"Cache-Control": "private, max-age=2592000, immutable"})
 
 
@@ -1018,9 +999,14 @@ async def upload_epub(file: UploadFile = File(...)):
         if os.path.exists(temp_path):
             os.remove(temp_path)
 
+    # The import already used the book's own cover; this only searches online without one.
+    # A slow search keeps running after the wait and shows up on the next page load.
+    search = asyncio.get_running_loop().run_in_executor(None, covers.ensure_online_cover, out_dir, book_obj)
+    await asyncio.wait([search], timeout=UPLOAD_COVER_WAIT)
+
     return {
         "book_id": os.path.basename(out_dir),
-        "title": book_obj.metadata.title,
+        "title": covers.clean_title(book_obj.metadata.title, book_obj.source_file),
         "chapters": len(book_obj.spine),
     }
 

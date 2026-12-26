@@ -36,7 +36,7 @@ This project illustrates how you can easily read books together with LLMs. Get E
 
 Organize your books with tags, track reading progress, and pick up where you left off.
 
-- Grid-based library with cover images
+- Library shelves with search, tag filters and automatic covers
 - Tag system for organization
 - Reading progress tracking
 - Drag & drop upload
@@ -141,7 +141,13 @@ Visit [localhost:8123](http://localhost:8123/) to see your library.
 
 ### Upload via UI
 
-Open the Library page and drag & drop your `.epub` or `.pdf` files to import.
+Drop `.epub` or `.pdf` files anywhere on the Library page, or use **Add book**.
+
+### Covers
+
+Covers come from the book itself: the EPUB's declared cover or the PDF's first page. If a book has none, its ISBN (or title and author) is looked up on Apple Books and Open Library. Set `LLMREADER_COVER_LOOKUP=0` to keep lookups off; those books get a drawn cover instead.
+
+Books already in the library are filled in at startup. To use original files you still have, run `uv run covers.py --originals /path/to/books`.
 
 ---
 
