@@ -163,7 +163,7 @@ def test_reader_page_embeds_saved_position(library):
     client.put("/api/books/p_data/progress", json={"chapter_index": 1, "scroll_percent": 0.53, "total_chapters": 2})
     page = client.get("/read/p_data/1")
     assert 'savedProgress: {"chapter_index": 1, "scroll_percent": 0.53}' in page.text
-    assert "no-store" in page.headers["cache-control"]
+    assert "no-cache" in page.headers["cache-control"]
 
 
 @pytest.mark.parametrize("stored", [

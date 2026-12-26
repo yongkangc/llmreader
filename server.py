@@ -985,7 +985,7 @@ async def read_chapter(request: Request, book_id: str, chapter_ref: str):
             "scroll_percent": progress.get("scroll_percent", 0),
         },
         "highlights": chapter_highlights(book_id, chapter_index),
-    }, headers={"Cache-Control": "private, no-store"})  # going back must not reuse old notes or positions
+    }, headers={"Cache-Control": "private, no-cache"})  # it embeds the reading position and highlights
 
 _IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
 
