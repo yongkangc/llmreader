@@ -71,11 +71,7 @@ async function scrollToAnchor() {
             const scrollTo = mainContainer.scrollTop + (targetRect.top - containerRect.top) - 20; // 20px offset from top
 
             // Smooth scroll within the container
-            releasePinnedScroll();
-            mainContainer.scrollTo({
-                top: scrollTo,
-                behavior: 'smooth'
-            });
+            scrollReaderTo(scrollTo);
 
             // Add a temporary highlight to show where we scrolled
             targetElement.style.backgroundColor = 'rgba(52, 152, 219, 0.2)';
@@ -691,15 +687,13 @@ document.addEventListener('keydown', function(e) {
 });
 
 // Keyboard navigation: Arrow keys for chapter navigation and scrolling
-document.addEventListener('keydown', function(e) {
+function handleReadingKeys(e) {
     // Ignore interactive/editable targets and modified shortcuts.
     const target = e.target;
     if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey ||
         (target instanceof Element && target.closest('input, textarea, select, button, a, [contenteditable], [role="textbox"], [role="button"], [role="link"], [role="menuitem"], [role="slider"]'))) {
         return;
     }
-
-    if (['ArrowUp', 'ArrowDown', ' ', 'PageUp', 'PageDown', 'Home', 'End'].includes(e.key)) releasePinnedScroll();
 
     const mainContainer = document.getElementById('main');
     const scrollAmount = window.innerHeight * 0.8; // Scroll 80% of viewport height
@@ -756,7 +750,8 @@ document.addEventListener('keydown', function(e) {
             mainContainer.scrollTo({ top: mainContainer.scrollHeight, behavior: scrollBehavior });
             break;
     }
-});
+}
+document.addEventListener('keydown', handleReadingKeys);
 
 // ===== HIGHLIGHTING SYSTEM =====
 
@@ -1514,6 +1509,7 @@ function openInlineEditor(noteEl, highlightId) {
 
     noteEl.classList.add('editing');
     activeInlineEditor = noteEl;
+    pausePinnedScroll();
 
     const textarea = noteEl.querySelector('.inline-note-textarea');
     const highlight = findHighlightById(highlightId);
@@ -1677,7 +1673,6 @@ function toggleNoteEditor() {
     openInlineEditor(noteEl, highlightId);
 
     // Scroll to make the editor visible
-    releasePinnedScroll();
     noteEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
@@ -1880,16 +1875,33 @@ let scrollRestored = false;
 // height; null once something else scrolls or the layout is final.
 let pinnedPercent = null;
 let pinnedLayout = null; // where the last pinned scroll landed, and in what scroll range
+let pinPaused = false; // stop moving the page, but keep reporting the saved position
 let releasePin = null;
 
-// Call before scrolling the reader somewhere on their request: the same click may
-// also change the layout, which would otherwise put the pinned position back.
 function releasePinnedScroll() {
     releasePin?.();
 }
 
-function applyPinnedScroll() {
+// Leave the page where it is while a note is being edited. The saved position still
+// counts until something scrolls: the chapter may be too short to have a real one yet.
+function pausePinnedScroll() {
     if (pinnedPercent === null) return;
+    pinPaused = true;
+    scrollRatio = null; // nor may a resize (e.g. the on-screen keyboard) put it back
+}
+
+// Smooth-scroll to a spot the reader asked for. The same click may also change the
+// layout, so don't let that put the pinned position back, unless nothing will move.
+function scrollReaderTo(top) {
+    const mainContainer = document.getElementById('main');
+    const range = mainContainer.scrollHeight - mainContainer.clientHeight;
+    const target = Math.min(range, Math.max(0, top));
+    if (Math.abs(target - mainContainer.scrollTop) > 2) releasePinnedScroll();
+    mainContainer.scrollTo({ top: target, behavior: 'smooth' });
+}
+
+function applyPinnedScroll() {
+    if (pinnedPercent === null || pinPaused) return;
     const mainContainer = document.getElementById('main');
     const range = mainContainer.scrollHeight - mainContainer.clientHeight;
     mainContainer.scrollTo({ top: pinnedPercent * range, behavior: 'instant' });
@@ -1903,6 +1915,7 @@ function pinScrollUntilSettled(percent) {
     const observer = new ResizeObserver(applyPinnedScroll);
     releasePin = () => {
         pinnedPercent = null;
+        pinPaused = false;
         releasePin = null;
         observer.disconnect();
         mainContainer.removeEventListener('scroll', onScroll);
@@ -1911,7 +1924,7 @@ function pinScrollUntilSettled(percent) {
     // make does, whether by touch, wheel, keyboard, TOC, search or read-aloud.
     const onScroll = () => {
         const range = mainContainer.scrollHeight - mainContainer.clientHeight;
-        if (range !== pinnedLayout.range) applyPinnedScroll(); // the layout moved, not the reader
+        if (!pinPaused && range !== pinnedLayout.range) applyPinnedScroll(); // the layout moved, not the reader
         else if (Math.abs(mainContainer.scrollTop - pinnedLayout.top) > 2) releasePinnedScroll();
     };
 
@@ -1921,7 +1934,13 @@ function pinScrollUntilSettled(percent) {
     observer.observe(document.getElementById('chapterContent'));
     mainContainer.addEventListener('scroll', onScroll, { passive: true });
     Promise.all([highlightsReady, pageLoaded]).then(() => {
-        applyPinnedScroll();
+        if (pinPaused && activeInlineEditor) {
+            // Images may have pushed the note being edited out of view
+            activeInlineEditor.scrollIntoView({ behavior: 'instant', block: 'nearest' });
+        } else {
+            pinPaused = false; // the note was closed without scrolling
+            applyPinnedScroll();
+        }
         releasePinnedScroll();
     });
 }
@@ -2173,21 +2192,22 @@ function highlightInChapter(query) {
     searchRanges = [];
     if (!query || query.length < 2) return;
 
-    const qLower = query.toLowerCase();
+    // Case-insensitive on the original text: lowercasing can change its length (İ)
+    const pattern = new RegExp(query.replace(/[\\^$.*+?()[\]{}|\/]/g, '\\$&'), 'giu');
     for (const run of collectSearchRuns(document.getElementById('chapterContent'))) {
-        const textLower = run.map(entry => entry.node.data.toLowerCase()).join('');
-        let idx = 0;
-        while ((idx = textLower.indexOf(qLower, idx)) !== -1) {
-            const end = idx + query.length;
-            const first = run[findTextEntry(run, idx)];
+        const text = run.map(entry => entry.node.data).join('');
+        for (const match of text.matchAll(pattern)) {
+            const start = match.index;
+            const end = start + match[0].length;
+            const first = run[findTextEntry(run, start)];
             const last = run[findTextEntry(run, end - 1)];
             const range = document.createRange();
-            range.setStart(first.node, idx - first.start);
+            range.setStart(first.node, start - first.start);
             range.setEnd(last.node, end - last.start);
             if (!useHighlightAPI) {
                 // DOM fallback: wrap the match, in one span per text node it covers
                 const matchIndex = searchRanges.length;
-                wrapIndexedText(run, idx, end, () => {
+                wrapIndexedText(run, start, end, () => {
                     const span = document.createElement('span');
                     span.className = 'search-match';
                     span.dataset.match = matchIndex;
@@ -2195,7 +2215,6 @@ function highlightInChapter(query) {
                 });
             }
             searchRanges.push(range);
-            idx = end;
         }
     }
 
@@ -2238,22 +2257,15 @@ function scrollToCurrentMatch() {
     const match = markCurrentMatch();
     if (!match) return;
 
-    releasePinnedScroll();
-    if (useHighlightAPI) {
-        // Scroll to range
-        const rect = match.getBoundingClientRect();
-        const main = document.getElementById('main');
-        // Land the match in the visible area below the search bar/results panel, not under it.
-        const panel = document.getElementById('searchResultsPanel');
-        const bar = document.getElementById('searchContainer');
-        const overlay = panel.classList.contains('show') ? panel : bar;
-        const occludedBottom = Math.max(0, overlay.getBoundingClientRect().bottom);
-        const visibleTop = Math.min(occludedBottom, main.clientHeight * 0.6);
-        const targetY = main.scrollTop + rect.top - (visibleTop + (main.clientHeight - visibleTop) / 3);
-        main.scrollTo({ top: targetY, behavior: 'smooth' });
-    } else {
-        match.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
+    const rect = match.getBoundingClientRect();
+    const main = document.getElementById('main');
+    // Land the match in the visible area below the search bar/results panel, not under it.
+    const panel = document.getElementById('searchResultsPanel');
+    const bar = document.getElementById('searchContainer');
+    const overlay = panel.classList.contains('show') ? panel : bar;
+    const occludedBottom = Math.max(0, overlay.getBoundingClientRect().bottom);
+    const visibleTop = Math.min(occludedBottom, main.clientHeight * 0.6);
+    scrollReaderTo(main.scrollTop + rect.top - (visibleTop + (main.clientHeight - visibleTop) / 3));
 }
 
 // Wrapping saved highlights moves text that existing search matches point into.

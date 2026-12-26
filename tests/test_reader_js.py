@@ -13,7 +13,8 @@ FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "fin
              "pinScrollUntilSettled", "loadSavedProgress", "scrollSettled", "restoreScrollPosition",
              "trackScrollRatio", "keepPositionOnResize", "cameFromOutsideBook", "findLinkJump",
              "setupTocScrollSpy", "releasePinnedScroll", "collectSearchRuns", "highlightInChapter",
-             "clearInChapterHighlights", "markCurrentMatch", "scrollToCurrentMatch", "refreshSearchMatches"]
+             "clearInChapterHighlights", "markCurrentMatch", "refreshSearchMatches",
+             "scrollReaderTo", "pausePinnedScroll", "openInlineEditor", "handleReadingKeys"]
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
 
@@ -75,7 +76,8 @@ function restore(paragraphs, highlights) {
 FAKE_PROGRESS_PAGE = """
 const READER = { root: '', savedProgress: { chapter_index: 0, scroll_percent: 0.2 } }, bookId = 'b', chapterIndex = 0, totalChapters = 1;
 let scrollRestored = true, pinnedPercent = null, lastSavedProgress = null, inFlightSave = null;
-let position = 0.1, beaconAccepts = true, pinnedLayout = null, releasePin = null;
+let position = 0.1, beaconAccepts = true, pinnedLayout = null, releasePin = null, pinPaused = false;
+let activeInlineEditor = null;
 const sent = [], requests = [];
 console.error = () => {};
 const getScrollPercent = () => position ?? main.scrollTop / (main.scrollHeight - main.clientHeight);
@@ -201,7 +203,7 @@ scrollRestored = false;
 const listeners = {};
 const main = {
     scrollTop: 0, scrollHeight: 1100, clientHeight: 100,
-    scrollTo({ top }) { this.scrollTop = Math.min(top, this.scrollHeight - this.clientHeight); },
+    scrollTo({ top }) { this.scrollTop = Math.max(0, Math.min(top, this.scrollHeight - this.clientHeight)); },
     addEventListener(type, f) { (listeners[type] ??= []).push(f); },
     removeEventListener(type, f) { listeners[type] = listeners[type].filter(g => g !== f); },
 };
@@ -369,9 +371,72 @@ def test_resize_keeps_the_scrolled_ratio():
 
 def test_requested_scroll_survives_a_layout_change_from_the_same_click():
     # Jumping to a search result also opens the results panel, which changes the scroll range.
-    steps = """await restoreScrollPosition(null);
-        main.scrollHeight = 1400; releasePinnedScroll(); scrollBy(5); growTo(1500); scrollBy(300)"""
-    assert open_chapter(steps, "[main.scrollTop, pinnedPercent, resizers.size]") == [505, None, 0]
+    steps = "await restoreScrollPosition(null); main.scrollHeight = 1400; scrollReaderTo(900); growTo(1500)"
+    assert open_chapter(steps, "[main.scrollTop, pinnedPercent, resizers.size]") == [900, None, 0]
+
+
+# The chapter is shorter than the window until its images arrive.
+UNSCROLLABLE = "main.scrollHeight = 100; await restoreScrollPosition(null)"
+IMAGES_ARRIVE = "saveProgress(true); growTo(1100); await load(); saveProgress(true)"
+
+
+@pytest.mark.parametrize("action", [
+    *(f"press('{key}')" for key in ["ArrowDown", "ArrowUp", " ", "PageDown", "PageUp", "Home", "End"]),
+    "scrollReaderTo(300)",
+])
+def test_requests_that_cannot_scroll_yet_keep_the_saved_position(action):
+    assert open_chapter(f"{KEYS}; {UNSCROLLABLE}; {action}; {IMAGES_ARRIVE}", "[main.scrollTop, sent]") \
+        == [200, [["beacon", 0.2]]]
+
+
+@pytest.mark.parametrize("key, expected", [("PageDown", 280), ("ArrowUp", 120), ("Home", 0), ("End", 1000)])
+def test_keys_that_scroll_take_over_the_held_position(key, expected):
+    steps = f"{KEYS}; await restoreScrollPosition(null); press('{key}'); growTo(2100); await load()"
+    assert open_chapter(steps, "[main.scrollTop, pinnedPercent]") == [expected, None]
+
+
+KEYS = """
+    globalThis.Element = class {};
+    window.innerHeight = 100;
+    window.matchMedia = () => ({ matches: false });
+    const jump = main.scrollTo;
+    main.scrollTo = function (options) { jump.call(this, options); if (options.behavior !== 'instant') emit('scroll'); };
+    main.scrollBy = function ({ top }) { this.scrollTo({ top: this.scrollTop + top }); };
+    const press = key => handleReadingKeys({ key, preventDefault() {} })"""
+
+NOTE = """
+    globalThis.findHighlightById = () => ({ note: 'text' });
+    globalThis.autoGrowTextarea = () => {};
+    const parts = { addEventListener() {}, focus() {} };
+    const note = {
+        classList: { add() {}, remove() {} }, querySelector: () => parts,
+        scrollIntoView() { main.scrollTo({ top: 640 }); emit('scroll'); },
+    }"""
+
+
+def test_editing_a_note_stops_the_held_position_from_moving_the_page():
+    steps = f"{NOTE}; await restoreScrollPosition(null); openInlineEditor(note, 'h'); growTo(5100)"
+    assert open_chapter(steps, "main.scrollTop") == 200
+    # An on-screen keyboard resizes the window.
+    assert open_chapter(steps + "; keepPositionOnResize(); nextFrame(); nextFrame()", "main.scrollTop") == 200
+    # Once loaded, the note is brought back into view and that is the position saved.
+    assert open_chapter(steps + "; await load(); saveProgress(true)", "[main.scrollTop, pinnedPercent, sent]") \
+        == [640, None, [["beacon", 0.128]]]
+
+
+def test_editing_a_note_before_the_chapter_can_scroll_keeps_the_saved_position():
+    steps = f"{NOTE}; {UNSCROLLABLE}; openInlineEditor(note, 'h'); saveProgress(true)"
+    assert open_chapter(steps, "sent") == [["beacon", 0.2]]
+
+
+def test_closing_a_note_without_scrolling_returns_to_the_saved_position():
+    steps = f"{NOTE}; {UNSCROLLABLE}; openInlineEditor(note, 'h'); activeInlineEditor = null; {IMAGES_ARRIVE}"
+    assert open_chapter(steps, "[main.scrollTop, sent]") == [200, [["beacon", 0.2]]]
+
+
+def test_scrolling_while_editing_a_note_is_not_undone():
+    steps = f"{NOTE}; await restoreScrollPosition(null); openInlineEditor(note, 'h'); scrollBy(300); await load()"
+    assert open_chapter(steps, "[main.scrollTop, pinnedPercent, pinPaused]") == [500, None, False]
 
 
 # `tree` nests [name, ...children]; strings are text nodes.
@@ -382,7 +447,6 @@ for (const type of [Text, Element]) {
     Object.defineProperty(type.prototype, 'parentElement', { get() { return this.parentNode; } });
 }
 Element.prototype.matches = function (selectors) { return selectors.split(', ').includes(this.name); };
-Element.prototype.scrollIntoView = function () { sent.push(['scrolled to', this.children[0].data]); };
 const build = tree => {
     if (typeof tree === 'string') return new Text(tree, null);
     const element = new Element(tree[0]);
@@ -466,13 +530,13 @@ def test_search_keeps_every_match_in_order():
     assert search_chapter(tree, "oak", "searchRanges.length") == 5
 
 
-def test_search_without_the_highlight_api_wraps_and_scrolls_to_split_matches():
+def test_search_without_the_highlight_api_wraps_split_matches():
     tree = ["p", "oak ", [MARK, "silver"], " oak and silver oak"]
     setup = "useHighlightAPI = false; flatResults = [0, 1].map(localIndex => ({ chapterIndex, localIndex }))"
     assert search_chapter(tree, "silver oak", "content.toString()", setup) \
         == f"<p>oak <{MARK}><i>silver</i></{MARK}><i> oak</i> and <i>silver oak</i></p>"
-    result = "(searchCurrentIndex = 1, scrollToCurrentMatch(), searchCurrentIndex = 0, scrollToCurrentMatch(), sent)"
-    assert search_chapter(tree, "silver oak", result, setup) == [["scrolled to", "silver oak"], ["scrolled to", "silver"]]
+    result = "[1, 0].map(i => { searchCurrentIndex = i; return markCurrentMatch().children[0].data; })"
+    assert search_chapter(tree, "silver oak", result, setup) == ["silver oak", "silver"]
 
 
 def test_matches_found_before_highlights_load_are_refreshed():
@@ -480,3 +544,17 @@ def test_matches_found_before_highlights_load_are_refreshed():
         content = build(['p', 'a ', ['mark.highlight', 'silver'], ' oak']), refreshSearchMatches(),
         [found(), marked.get('search-current').ranges.map(String)])"""
     assert search_chapter(["p", "a silver oak"], "silver oak", result) == [["silver oak"], ["silver oak"]]
+
+
+@pytest.mark.parametrize("tree, query, expected", [
+    # Lowercasing these changes their length, which must not shift or drop later matches.
+    (["p", [MARK, "\u0130stanbul"], " \u0130\u0130\u0130 oak, OAK"], "oak", ["oak", "OAK"]),
+    (["p", "\u0130\u0130", [MARK, "oak"]], "oak", ["oak"]),
+    (["p", "in \u0130stanbul"], "\u0130stanbul", ["\u0130stanbul"]),
+    (["p", "\U0001F600 Stra\u00dfe \U0001F600"], "stra\u00dfe \U0001F600", ["Stra\u00dfe \U0001F600"]),
+    # Punctuation is literal.
+    (["p", "a.b axb a", [MARK, ".B"]], "a.b", ["a.b", "a.B"]),
+    (["p", r"x (1+1)*[2]{3}|^$?\/- y"], r"(1+1)*[2]{3}|^$?\/-", [r"(1+1)*[2]{3}|^$?\/-"]),
+])
+def test_search_is_literal_and_case_insensitive_on_the_original_text(tree, query, expected):
+    assert search_chapter(tree, query) == expected
