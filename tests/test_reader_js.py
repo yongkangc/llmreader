@@ -414,7 +414,9 @@ SECTIONS = """
         }, tops = { a: 0, b: 500 };
         let active;
         const anchors = {};
-        for (const id in tops) anchors[id] = { getBoundingClientRect: () => ({ top: tops[id] - main.scrollTop }) };
+        let measured = 0;
+        for (const id in tops) anchors[id] = { getBoundingClientRect: () => { measured++; return { top: tops[id] - main.scrollTop }; } };
+        globalThis.getComputedStyle = el => ({ position: el.position ?? 'static' });
         document.getElementById = id => ({ main, chapterContent: content, ...anchors })[id];
         document.querySelectorAll = () => ['a', 'b'].map(id => ({ id, href: `c#${id}` }));
         globalThis.tocLinkHref = link => link.href;
@@ -453,6 +455,28 @@ def test_scroll_spy_follows_anchors_moved_by_typography():
         applyFontSettings(); tops.b -= 31;
         seen.push(scrollTo(460))"""
     assert open_chapter(steps, "seen") == ["a", "b", "a", "b"]
+
+
+@pytest.mark.parametrize("position", ["sticky", "-webkit-sticky", "fixed"])
+@pytest.mark.parametrize("pinned", ["anchors.b", "(anchors.b.parentElement = {})"])
+def test_scroll_spy_follows_pinned_headings(pinned, position):
+    # Going up from the end, "b" was last measured while pinned at 900px and moves along.
+    steps = f"""{SECTIONS}; {pinned}.position = '{position}'; const seen = [];
+        for (const top of [900, 600, 480]) {{ tops.b = Math.max(500, top); seen.push(scrollTo(top)); }}
+        seen.push(scrollTo(400))"""
+    assert open_chapter(steps, "seen") == ["b", "b", "b", "a"]
+
+
+def test_scrolling_past_ordinary_headings_measures_them_once():
+    steps = f"{SECTIONS}; anchors.a.position = 'relative'; const seen = [900, 600, 400, 480].map(scrollTo)"
+    assert open_chapter(steps, "[seen, measured]") == [["b", "b", "a", "b"], 2]
+
+
+def test_headings_pinned_at_the_same_spot_pick_the_first_in_the_toc():
+    # Listed as "a", "b" but the other way round in the chapter.
+    steps = f"""{SECTIONS}; anchors.a.position = anchors.b.position = 'sticky';
+        const seen = [0, 700].map(top => {{ tops.a = Math.max(500, top); tops.b = Math.max(0, top); return scrollTo(top); }})"""
+    assert open_chapter(steps, "seen") == ["b", "a"]
 
 
 @pytest.mark.parametrize("scrolled_first", [False, True])
@@ -581,7 +605,7 @@ def search_chapter(tree, query, result="found()", setup=""):
     return run_js(f"(() => {{ {steps}; return {result}; }})()", SEARCHED_CHAPTER)
 
 
-MARK = "mark.highlight"
+MARK = "mark[data-highlight-id]"
 
 
 @pytest.mark.parametrize("tree", [
@@ -605,6 +629,7 @@ def test_search_ignores_note_text_between_matched_words():
     ["article", ["p", "silver "], ["p", "oak"]],
     ["p", "silver ", ["br"], "oak"],
     ["p", ["b", "silver "], "oak"],
+    ["p", "silver ", ["mark.highlight", "oak"]],  # the book's own, not a saved highlight
 ])
 def test_search_does_not_join_separate_elements(tree):
     assert search_chapter(tree, "silver oak") == []
@@ -626,7 +651,7 @@ def test_search_without_the_highlight_api_wraps_split_matches():
 
 def test_matches_found_before_highlights_load_are_refreshed():
     result = """(crossChapterResults = { query: 'silver oak' }, flatResults = [{ chapterIndex, localIndex: 0 }],
-        content = build(['p', 'a ', ['mark.highlight', 'silver'], ' oak']), refreshSearchMatches(),
+        content = build(['p', 'a ', ['mark[data-highlight-id]', 'silver'], ' oak']), refreshSearchMatches(),
         [found(), marked.get('search-current').ranges.map(String)])"""
     assert search_chapter(["p", "a silver oak"], "silver oak", result) == [["silver oak"], ["silver oak"]]
 

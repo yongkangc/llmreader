@@ -191,7 +191,7 @@ function setupTocScrollSpy() {
             const [file, anchor] = tocLinkHref(link).split('#');
             if (!anchor || file !== READER.chapterHref) return;
             const el = document.getElementById(anchor);
-            if (el && main.contains(el)) sections.push({ link, el, top: 0 });
+            if (el && main.contains(el)) sections.push({ link, el, top: 0, order: sections.length });
         });
     }
 
@@ -199,17 +199,32 @@ function setupTocScrollSpy() {
     function measureSections() {
         const origin = main.getBoundingClientRect().top - main.scrollTop;
         for (const section of sections) section.top = section.el.getBoundingClientRect().top - origin;
-        sections.sort((a, b) => a.top - b.top); // stable: TOC order breaks ties
+        sections.sort((a, b) => a.top - b.top || a.order - b.order); // TOC order breaks ties
         sectionOffsetsStale = false;
+    }
+
+    // Whether scrolling moves any section's anchor within the content, as it or an element
+    // around it is pinned to the window.
+    function hasPinnedSection() {
+        const checked = new Set([main]);
+        return sections.some(({ el }) => {
+            for (let e = el; e && !checked.has(e); e = e.parentElement) {
+                checked.add(e);
+                if (/sticky|fixed/.test(getComputedStyle(e).position)) return true;
+            }
+            return false;
+        });
     }
 
     let ticking = false;
     let currentLink = null;
+    let isPinned = false;
     function update() {
         ticking = false;
         if (sections === null) collectSections();
         if (sections.length < 2) return;
-        if (sectionOffsetsStale) measureSections();
+        if (sectionOffsetsStale) isPinned = hasPinnedSection();
+        if (sectionOffsetsStale || isPinned) measureSections();
 
         const active = findActiveSection(sections, main.scrollTop + main.clientHeight * 0.25)?.link;
         if (!active) return;
@@ -2169,13 +2184,14 @@ function updateSearchUI() {
 // ---- In-chapter highlighting (CSS Highlight API with DOM fallback) ----
 
 // The chapter's text as runs of adjacent text nodes, each indexed like buildTextIndex.
-// Saved highlights and their notes don't interrupt a run; any other element does.
+// Saved highlights and their notes don't interrupt a run; any other element does, also
+// the book's own <mark>s.
 function collectSearchRuns(content) {
     const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
         acceptNode(node) {
             if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
             if (node.matches('.inline-note, script, style')) return NodeFilter.FILTER_REJECT;
-            return node.matches('mark.highlight') ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_ACCEPT;
+            return node.matches('mark[data-highlight-id]') ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_ACCEPT;
         }
     });
 
@@ -2189,7 +2205,7 @@ function collectSearchRuns(content) {
             continue;
         }
         let parent = node.parentElement;
-        while (parent.matches('mark.highlight')) parent = parent.parentElement;
+        while (parent.matches('mark[data-highlight-id]')) parent = parent.parentElement;
         if (!run || parent !== runParent) {
             run = [];
             runs.push(run);
