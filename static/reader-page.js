@@ -1118,8 +1118,18 @@ function scrollToOffset(targetOffset, searchText) {
     }
 }
 
+// The most recent of the highlights overlapping at an element. It is the innermost mark,
+// unless it was made while the older ones were still loading.
+function newestHighlightAt(element) {
+    const ids = new Set();
+    for (let mark = element; mark = mark?.closest('mark[data-highlight-id]'); mark = mark.parentElement) {
+        ids.add(mark.dataset.highlightId);
+    }
+    return loadedHighlights.filter(highlight => ids.has(highlight.id)).pop()?.id;
+}
+
 function addHighlightMarkListeners(mark, highlightId) {
-    mark.addEventListener('click', (e) => handleHighlightClick(e, highlightId));
+    mark.addEventListener('click', (e) => handleHighlightClick(e, newestHighlightAt(e.target) ?? highlightId));
     mark.addEventListener('mouseenter', (e) => showNoteTooltip(e, highlightId));
     mark.addEventListener('mouseleave', hideNoteTooltip);
 }
@@ -2094,9 +2104,9 @@ function saveProgress(finalSave = false) {
     const url = `${READER.root}/api/books/${bookId}/progress`;
     const body = progressPayload();
     if (body === lastSavedProgress) return;
-    // A request still in flight may be cancelled with the page, so a final save
-    // doesn't count on it.
-    if (!finalSave && body === inFlightSave?.body) return;
+    // An ordinary request still in flight may be cancelled with the page, so a final
+    // save doesn't count on it.
+    if (body === inFlightSave?.body && (!finalSave || inFlightSave.keepalive)) return;
     if (finalSave && navigator.sendBeacon) {
         const sent = navigator.sendBeacon(url, new Blob([body], { type: 'application/json' }));
         if (sent) {
@@ -2106,7 +2116,7 @@ function saveProgress(finalSave = false) {
         }
     }
 
-    const save = { body };
+    const save = { body, keepalive: finalSave };
     inFlightSave = save;
     lastSavedProgress = null;
     // Only the newest save says what the server holds; a failed one can be retried.

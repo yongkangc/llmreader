@@ -18,7 +18,7 @@ FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "fin
              "openInlineEditor", "closeInlineEditor", "lowercaseWithOffsets", "canScrollTo",
              "scrollToCurrentMatch", "startReaderJump", "jumpToAnchor", "scrollToAnchor",
              "performSearch", "restoreSearch", "decodeEscapes", "findAnchorTarget", "findAndGo",
-             "loadHighlights", "fetchHighlights", "jumpToLinkedHighlight", "jumpToLinkedAnchor", "createHighlightInstant", "upsertLoadedHighlight", "findHighlightById",
+             "loadHighlights", "fetchHighlights", "newestHighlightAt", "addHighlightMarkListeners", "jumpToLinkedHighlight", "jumpToLinkedAnchor", "createHighlightInstant", "upsertLoadedHighlight", "findHighlightById",
              "removeHighlightLocally", "normalizeHighlightTags"]
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
@@ -183,6 +183,13 @@ def test_scroll_spy_finds_section_at_position(position, expected):
     ("saveProgress(); saveProgress(true); saveProgress(true)", [["fetch", 0.1], ["beacon", 0.1]]),
     ("saveProgress(); saveProgress(true); await disconnect(0); saveProgress(true)", [["fetch", 0.1], ["beacon", 0.1]]),
     ("beaconAccepts = false; saveProgress(true)", [["keepalive", 0.1]]),
+    # Without beacons a pending keepalive request outlives the page, so it is sent once too,
+    ("beaconAccepts = false; saveProgress(true); saveProgress(true)", [["keepalive", 0.1]]),
+    # but not instead of a newer position, a failed one, or an ordinary request.
+    ("beaconAccepts = false; saveProgress(true); position = 0.2; saveProgress(true)", [["keepalive", 0.1], ["keepalive", 0.2]]),
+    ("beaconAccepts = false; saveProgress(true); await respond(0, false); saveProgress(true)",
+     [["keepalive", 0.1], ["keepalive", 0.1]]),
+    ("beaconAccepts = false; saveProgress(); saveProgress(true); saveProgress(true)", [["fetch", 0.1], ["keepalive", 0.1]]),
     # A late response to an older save doesn't hide the newer position.
     ("saveProgress(); position = 0.2; saveProgress(); await respond(1); await respond(0); position = 0.1; saveProgress()",
      [["fetch", 0.1], ["fetch", 0.2], ["fetch", 0.1]]),
@@ -832,6 +839,28 @@ def test_a_highlight_made_while_loading_is_shown_once(answers):
         loadHighlights(); await load(); createHighlightInstant({{}}); {answers}"""
     assert open_chapter(steps, "[marks.map(m => m[0]).sort(), loadedHighlights.map(h => h.id).sort()]") \
         == [["made", "old"], ["made", "old"]]
+
+
+# Marks as nested in the page, outermost first; the innermost is clicked.
+@pytest.mark.parametrize("nested, expected", [
+    (["old", "made"], "made"),
+    (["made", "old"], "made"),  # "old" was loaded after "made" was created inside it
+    (["old"], "old"),
+    (["older", "made", "old"], "made"),
+])
+def test_clicking_overlapping_highlights_picks_the_newest(nested, expected):
+    steps = f"""globalThis.loadedHighlights = ['older', 'old', 'other', 'made'].map(id => ({{ id }})); let clicked;
+        globalThis.handleHighlightClick = (e, id) => {{ clicked = id; }};
+        globalThis.showNoteTooltip = globalThis.hideNoteTooltip = () => {{}};
+        class Mark {{
+            constructor(parentElement, id) {{ this.parentElement = parentElement; this.dataset = {{ highlightId: id }}; }}
+            closest() {{ return this; }}
+            addEventListener(type, f) {{ this[type] = f; }}
+        }}
+        const paragraph = {{ closest: () => null }};
+        const mark = {json.dumps(nested)}.reduce((parent, id) => new Mark(parent, id), paragraph);
+        addHighlightMarkListeners(mark, mark.dataset.highlightId); mark.click({{ target: mark }})"""
+    assert run_js(f"(async () => {{ {steps}; return clicked; }})()") == expected
 
 
 # Search responses list one local match per entry; records which index is scrolled to.
