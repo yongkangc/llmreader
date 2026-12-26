@@ -406,11 +406,11 @@ def test_book_names_that_are_not_valid_url_escapes(referrer, expected):
 
 # A chapter with sections "a" at the top and "b" 500px down.
 SECTIONS = """
-        const observed = new Map();
+        const observed = new Map(), captured = [];
         globalThis.ResizeObserver = class { constructor(f) { this.f = f; } observe(el) { observed.set(el, this.f); } };
         READER.chapterHref = 'c';
         const container = {}, content = {
-            parentElement: container, addEventListener: (type, f) => { document[`on${type}`] = f; },
+            parentElement: container, addEventListener: (type, f, capture) => { document[`on${type}`] = f; if (capture) captured.push(type); },
         }, tops = { a: 0, b: 500 };
         let active;
         const anchors = {};
@@ -453,6 +453,17 @@ def test_scroll_spy_follows_anchors_moved_by_typography():
         applyFontSettings(); tops.b -= 31;
         seen.push(scrollTo(460))"""
     assert open_chapter(steps, "seen") == ["a", "b", "a", "b"]
+
+
+@pytest.mark.parametrize("scrolled_first", [False, True])
+def test_scroll_spy_follows_anchors_moved_by_opening_details(scrolled_first):
+    # Opening one below "b" closes an equally tall one above it: nothing is resized. The
+    # event comes after the change, maybe only after a scroll. It doesn't bubble.
+    scroll, toggle = "seen.push(scrollTo(400))", "document.ontoggle(); nextFrame(); seen.push(active)"
+    steps = f"""{SECTIONS}; const seen = [scrollTo(400), scrollTo(480), scrollTo(400)]; tops.b -= 100;
+        {"; ".join([scroll, toggle] if scrolled_first else [toggle, scroll])}"""
+    assert open_chapter(steps, "[seen, captured, frames.length]") \
+        == [["a", "b", "a", "a" if scrolled_first else "b", "b"], ["toggle"], 0]
 
 
 def test_scroll_spy_checks_again_after_a_resize_that_also_scrolled():
