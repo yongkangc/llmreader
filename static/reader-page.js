@@ -275,11 +275,14 @@ updateActiveTOCItem();
 
 // Call scrollToAnchor when the page loads. Without an anchor the scroll-spy may
 // already be tracking the restored position, so leave the TOC to it.
-const anchorJump = pageLoaded.then(() => {
+async function jumpToLinkedAnchor() {
+    await pageLoaded;
+    await editorClosed();
     if (!window.location.hash || (latestJump && latestJump.kind !== 'anchor')) return;
     updateActiveTOCItem();
-    return scrollToAnchor();
-});
+    await scrollToAnchor();
+}
+const anchorJump = jumpToLinkedAnchor();
 
 // Also call scrollToAnchor when navigating within the same page (hash changes)
 window.addEventListener('hashchange', jumpToAnchor);
@@ -981,51 +984,22 @@ function createContentTextWalker(content) {
     });
 }
 
-// Highlights made on this page, even if deleted since. The initial response may be
-// older than what happened to them here.
-const createdHighlightIds = new Set();
-
-// Whether the page was just rendered: going back or restoring a tab may reuse old HTML.
-function isFreshPage() {
-    const navigation = performance.getEntriesByType('navigation')[0];
-    return Boolean(navigation) && navigation.type !== 'back_forward' && !document.wasDiscarded;
-}
-
-// The current highlights or, if they don't arrive soon, the ones in the old HTML.
-async function fetchHighlights() {
-    const request = fetch(`${READER.root}/api/books/${bookId}/highlights?chapter_index=${chapterIndex}`)
-        .then(response => response.json())
-        .then(data => data.highlights || Promise.reject(new Error('No highlights in the response')));
-    const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out')), 3000));
-    try {
-        return await Promise.race([request, timeout]);
-    } catch (error) {
-        console.error('Failed to refresh highlights:', error);
-        return READER.highlights;
-    }
-}
-
 // Show the chapter's highlights and notes, which come with the page
-let highlightsSettled = false;
 async function loadHighlights() {
+    await null; // let this script finish setting up first
     try {
-        const highlights = await (isFreshPage() ? READER.highlights : fetchHighlights());
-        const savedHighlights = highlights
-            .filter(h => h.chapter_index === chapterIndex && !createdHighlightIds.has(h.id))
-            .map(highlight => ({
-                ...highlight,
-                note: highlight.note || '',
-                tags: normalizeHighlightTags(highlight.tags || [])
-            }));
+        loadedHighlights = READER.highlights.map(highlight => ({
+            ...highlight,
+            note: highlight.note || '',
+            tags: normalizeHighlightTags(highlight.tags || [])
+        }));
 
-        loadedHighlights = [...savedHighlights, ...loadedHighlights];
-        applyHighlightsToDOM(savedHighlights);
+        applyHighlightsToDOM(loadedHighlights);
         refreshSearchMatches();
         renderBulkTagSuggestions();
     } catch (error) {
         console.error('Failed to load highlights:', error);
     }
-    highlightsSettled = true;
 }
 
 // Scroll to a highlight if the URL hash contains a highlight ID
@@ -1345,14 +1319,9 @@ async function createHighlightInstant(selectionRect) {
             // Apply highlight to DOM
             try {
                 const range = currentSelection.range;
-                // The initial highlights response may have included and marked it already
-                const isMarked = Boolean(findHighlightById(result.highlight.id));
-                createdHighlightIds.add(result.highlight.id);
                 const createdHighlight = upsertLoadedHighlight(result.highlight);
 
-                if (!isMarked) {
-                    applyHighlightToRange(range, createdHighlight.id, createdHighlight.note, createdHighlight.tags);
-                }
+                applyHighlightToRange(range, createdHighlight.id, createdHighlight.note, createdHighlight.tags);
                 renderBulkTagSuggestions();
 
                 // Store for undo
@@ -1507,7 +1476,7 @@ function hideNoteTooltip() {
 
 // Inline note management
 let activeInlineEditor = null; // track currently editing note
-let onEditorClosed = () => {};
+const editorWaiters = []; // called once it is closed
 // Where the page was when it last moved by itself, or null if it may be about to
 let editorLayout = null;
 let inlineNoteSaveTimers = {}; // debounce timers per highlight
@@ -1581,6 +1550,7 @@ function openInlineEditor(noteEl, highlightId) {
     const textarea = noteEl.querySelector('.inline-note-textarea');
     const highlight = findHighlightById(highlightId);
     textarea.value = highlight?.note || '';
+    textarea._isEdited = false;
     autoGrowTextarea(textarea);
     textarea.focus({ preventScroll: true }); // revealed below
     // Place cursor at end
@@ -1592,6 +1562,7 @@ function openInlineEditor(noteEl, highlightId) {
 
     // Auto-save on input with debounce
     textarea._inputHandler = () => {
+        textarea._isEdited = true;
         followCaret();
         autoGrowTextarea(textarea);
         debouncedSaveInlineNote(highlightId, textarea);
@@ -1633,19 +1604,20 @@ function closeInlineEditor(noteEl, save) {
 
     const noteText = textarea.value.trim();
 
-    if (save && noteText) {
-        // Fire final save
+    // Fire final save. Without edits there is none: the note may be newer elsewhere by now.
+    if (textarea._isEdited && (save || !noteText)) {
+        const highlight = findHighlightById(highlightId);
+        if (highlight) highlight.note = noteText; // reopening it may come before the response
         saveInlineNoteToServer(highlightId, noteText);
     }
 
     noteEl.classList.remove('editing');
     activeInlineEditor = null;
     document.getElementById('main').style.scrollBehavior = '';
-    onEditorClosed();
+    editorWaiters.splice(0).forEach(resolve => resolve());
 
     // If note is now empty, remove the inline note element
     if (!noteText) {
-        saveInlineNoteToServer(highlightId, '');
         noteEl.remove();
         return;
     }
@@ -1892,9 +1864,13 @@ document.addEventListener('touchend', handleOutsideInteraction);
 // The chapter is already parsed here, so don't wait for images to show highlights.
 const highlightsReady = loadHighlights();
 // Jumping to one does wait: images above it would shift the target.
-const highlightJump = Promise.all([highlightsReady, pageLoaded]).then(() => {
+async function jumpToLinkedHighlight() {
+    await pageLoaded;
+    await highlightsReady;
+    await editorClosed();
     if (!latestJump) scrollToHighlightFromHash();
-});
+}
+const highlightJump = jumpToLinkedHighlight();
 
 // ===== READING PROGRESS TRACKING =====
 const totalChapters = READER.totalChapters;
@@ -1969,10 +1945,10 @@ function cameFromOutsideBook() {
 }
 
 // Usually the position is restored after load, and asked from the server: coming from
-// this book (or a reload of it) the page can be rendered before the outgoing one's last
-// save arrives, and back/forward or restored tabs may reuse old HTML. Opening a book
-// from elsewhere the rendered position is current, and without media that is still to
-// change the chapter's height it can be used right away.
+// this book (or a reload of it, or going back) the page can be rendered before the
+// outgoing one's last save arrives. Opening a book from elsewhere the rendered position
+// is current, and without media that is still to change the chapter's height it can be
+// used right away.
 function canRestoreBeforeLoad() {
     const navigation = performance.getEntriesByType('navigation')[0];
     return navigation?.type === 'navigate' && !document.wasDiscarded && cameFromOutsideBook() &&
@@ -2067,23 +2043,22 @@ async function openLink(linkJump) {
 // Wait until no note is being edited, or the reader goes elsewhere.
 async function editorClosed() {
     while (activeInlineEditor && !latestJump) {
-        await Promise.race([new Promise(resolve => { onEditorClosed = resolve; }), openingSuperseded]);
+        await Promise.race([new Promise(resolve => editorWaiters.push(resolve)), openingSuperseded]);
     }
 }
 
 async function restoreSavedPosition() {
-    let saved = READER.savedProgress;
+    let progress = READER.savedProgress;
     if (!canRestoreBeforeLoad()) {
         await pageLoaded;
-        saved = loadSavedProgress();
+        const request = loadSavedProgress();
+        yieldToScrolling(request);
+        progress = await Promise.race([request, openingSuperseded]);
     }
-    yieldToScrolling(Promise.all([saved, highlightsReady]));
-    const progress = await Promise.race([saved, openingSuperseded]);
     if (latestJump || !isSavedHere(progress)) return;
 
-    // Notes make the chapter longer, so its percentages mean nothing without them. And
-    // don't scroll away from one being edited. Nothing is saved in the meantime.
-    await Promise.race([highlightsReady, openingSuperseded]);
+    await highlightsReady; // their notes make the chapter longer
+    // Don't scroll away from a note being edited. Nothing is saved in the meantime.
     await editorClosed();
     if (!latestJump) scrollToPercent(progress.scroll_percent);
 }
@@ -2098,18 +2073,16 @@ async function restoreScrollPosition(linkJump) {
     await pageLoaded;
     // Wait for a jump to land. A reader scrolling by hand is already where they want to be.
     if (latestJump ? latestJump.kind !== 'scroll' : linkJump) {
-        await anchorJump; // repeats an anchor jump made before the images were in
+        if (latestJump) await anchorJump; // repeats an anchor jump made before the images were in
         await scrollSettled();
     }
     scrollRestored = true;
 }
 
 function progressPayload() {
-    // Without its notes the chapter's end isn't final, and 100% marks the book completed for good
-    const maxPercent = highlightsSettled ? 1 : 0.99;
     return JSON.stringify({
         chapter_index: chapterIndex,
-        scroll_percent: Math.min(getScrollPercent(), maxPercent),
+        scroll_percent: getScrollPercent(),
         total_chapters: totalChapters
     });
 }
@@ -2393,7 +2366,7 @@ function refreshSearchMatches() {
 // ---- Cross-chapter search via server ----
 // `opening`: for the page's own URL rather than a request made on the page.
 async function performSearch(query, opening = false) {
-    const jumpBefore = opening ? null : latestJump; // it may be older than this call when opening
+    const jumpBefore = latestJump;
     clearInChapterHighlights();
     searchRanges = [];
     searchCurrentIndex = -1;
@@ -2448,8 +2421,8 @@ async function performSearch(query, opening = false) {
             searchCurrentIndex = firstLocal >= 0 ? firstLocal : 0;
             updateSearchUI();
             highlightActiveResult();
-            if (flatResults[searchCurrentIndex].chapterIndex === chapterIndex && latestJump === jumpBefore) {
-                scrollToCurrentMatch(opening);
+            if (flatResults[searchCurrentIndex].chapterIndex === chapterIndex && latestJump === jumpBefore && !opening) {
+                scrollToCurrentMatch();
             }
         } else {
             updateSearchUI();
@@ -2581,8 +2554,9 @@ async function restoreSearch() {
             searchCurrentIndex = si;
             updateSearchUI();
             highlightActiveResult();
-            if (!latestJump) scrollToCurrentMatch(true);
         }
+        await editorClosed();
+        if (!latestJump && flatResults[searchCurrentIndex]?.chapterIndex === chapterIndex) scrollToCurrentMatch(true);
     }
 }
 
