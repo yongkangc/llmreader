@@ -254,7 +254,9 @@ function setupTocScrollSpy() {
     [main, content.parentElement, content].forEach(el => resizeObserver.observe(el));
     // Switching notes can move them too without changing the chapter's height
     content.addEventListener('focusin', () => { sectionOffsetsStale = true; });
-    // So can opening one <details> that closes another, or scrolling a box in the chapter
+    // So can showing highlights and notes in a box of fixed height,
+    new MutationObserver(onLayoutChange).observe(content, { childList: true, subtree: true });
+    // opening one <details> that closes another, or scrolling a box in the chapter
     // (not #main, which is around it). These events don't bubble.
     content.addEventListener('toggle', onLayoutChange, true);
     content.addEventListener('scroll', onLayoutChange, true);
@@ -1999,12 +2001,23 @@ function cameFromOutsideBook() {
 // Usually highlights and the position are requested after load: coming from this book (or
 // a reload of it, or going back) the page can be rendered before the outgoing one's last
 // saves arrive, or be a reused old copy. Opening a book from elsewhere the page is
-// current, and without media that is still to change the chapter's height all of it can
-// be shown right away.
+// current (but see getKnownProgress), and without media that is still to change the
+// chapter's height all of it can be shown right away.
 function canShowBeforeLoad() {
     const navigation = performance.getEntriesByType('navigation')[0];
     return navigation?.type === 'navigate' && !document.wasDiscarded && cameFromOutsideBook() &&
         !document.getElementById('chapterContent').querySelector('img, image, picture, video, iframe, object, embed');
+}
+
+// The position the page came with, or the one this browser just sent: a book reopened
+// quickly can be rendered before that arrives.
+function getKnownProgress() {
+    try {
+        const sent = JSON.parse(localStorage.getItem('readerSentProgress'));
+        const age = Date.now() - sent?.sentAt;
+        if (sent?.book === bookId && age >= 0 && age < 30000) return sent;
+    } catch (e) { /* storage is off */ }
+    return READER.savedProgress;
 }
 
 async function loadSavedProgress() {
@@ -2031,7 +2044,8 @@ function linksToSpot() {
 async function restoreScrollPosition() {
     if (canShowBeforeLoad()) {
         await highlightsReady; // notes make the chapter longer
-        if (!linksToSpot() && isSavedHere(READER.savedProgress)) scrollToPercent(READER.savedProgress.scroll_percent);
+        const progress = getKnownProgress();
+        if (!linksToSpot() && isSavedHere(progress)) scrollToPercent(progress.scroll_percent);
     } else {
         await pageLoaded;
         const progress = linksToSpot() ? null : await loadSavedProgress();
@@ -2048,12 +2062,24 @@ async function restoreScrollPosition() {
     scrollRestored = true;
 }
 
-function progressPayload() {
+function progressPayload(scrollPercent) {
     return JSON.stringify({
         chapter_index: chapterIndex,
-        scroll_percent: getScrollPercent(),
+        scroll_percent: scrollPercent,
         total_chapters: totalChapters
     });
+}
+
+// The position once the notes embedded in the page are shown, without showing them.
+function getScrollPercentWithNotes() {
+    const notes = READER.highlights.filter(({ id, note }) => note?.trim() && !findHighlightById(id));
+    applyHighlightsToDOM(notes);
+    const percent = getScrollPercent();
+    for (const { id } of notes) {
+        removeInlineNote(id);
+        unwrapHighlightMarks(id);
+    }
+    return percent;
 }
 
 // Skip saves that would send the same position again (load + restore, or
@@ -2063,17 +2089,25 @@ let inFlightSave = null;
 
 function saveProgress(finalSave = false) {
     if (!scrollRestored) return;
+    let scrollPercent = getScrollPercent();
     // This would mark the book completed for good, but maybe its end only looks reached.
-    if (notesPending && overallPercentFor(getScrollPercent()) >= 100) {
-        highlightsReady.then(() => saveProgress(finalSave));
-        return;
+    if (notesPending && overallPercentFor(scrollPercent) >= 100) {
+        if (!finalSave) {
+            highlightsReady.then(() => saveProgress());
+            return;
+        }
+        scrollPercent = getScrollPercentWithNotes(); // the page may not live to see them
     }
     const url = `${READER.root}/api/books/${bookId}/progress`;
-    const body = progressPayload();
+    const body = progressPayload(scrollPercent);
     if (body === lastSavedProgress) return;
     // An ordinary request still in flight may be cancelled with the page, so a final
     // save doesn't count on it.
     if (body === inFlightSave?.body && (!finalSave || inFlightSave.keepalive)) return;
+    try {
+        const sent = { book: bookId, sentAt: Date.now(), chapter_index: chapterIndex, scroll_percent: scrollPercent };
+        localStorage.setItem('readerSentProgress', JSON.stringify(sent));
+    } catch (e) { /* storage is off */ }
     if (finalSave && navigator.sendBeacon) {
         const sent = navigator.sendBeacon(url, new Blob([body], { type: 'application/json' }));
         if (sent) {

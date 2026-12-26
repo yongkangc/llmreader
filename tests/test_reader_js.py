@@ -10,7 +10,7 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[1] / "static" / "reader-page.js"
 FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "findActiveSection",
              "progressPayload", "saveProgress", "saveOpenedChapter", "getRangeOffsets", "createRangeFromOffsets", "getTextNodesInRange", "applyFontSettings", "saveReopenedPage", "scrollToPercent",
-             "canShowBeforeLoad", "loadSavedProgress", "isSavedHere",
+             "canShowBeforeLoad", "getKnownProgress", "getScrollPercentWithNotes", "loadSavedProgress", "isSavedHere",
              "overallPercentFor", "linksToSpot", "restoreScrollPosition",
              "trackScrollRatio", "keepPositionOnResize", "cameFromOutsideBook",
              "setupTocScrollSpy", "collectSearchRuns", "highlightInChapter",
@@ -79,11 +79,14 @@ function restore(paragraphs, highlights) {
 
 # Records each save as [transport, scroll_percent]; tests settle the fetches themselves.
 FAKE_PROGRESS_PAGE = """
-const READER = { root: '', savedProgress: { chapter_index: 0, scroll_percent: 0.2 }, chapterIndex: 0 }, bookId = 'b', chapterIndex = 0;
+const READER = { root: '', savedProgress: { chapter_index: 0, scroll_percent: 0.2 }, highlights: [], chapterIndex: 0 }, bookId = 'b', chapterIndex = 0;
 let totalChapters = 1;
 let scrollRestored = true, lastSavedProgress = null, inFlightSave = null;
 let position = 0.1, beaconAccepts = true;
-const UNCACHED = { cache: 'no-store' };
+const UNCACHED = { cache: 'no-store' }, stored = {};
+Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: key => stored[key] ?? null, setItem(key, value) { stored[key] = value; },
+} });
 let sectionOffsetsStale = true, activeInlineEditor = null, notesPending = false, highlightsReady = Promise.resolve();
 const sectionWeights = null;
 const sent = [], requests = [];
@@ -309,6 +312,40 @@ def test_reload_and_reused_pages_restore_the_servers_position(setup):
     assert open_chapter(steps, "[main.scrollTop, sent]") == [700, [["read"], ["beacon", 0.7]]]
 
 
+# The outgoing page (`leave`) sent 70%, but this one may be rendered before that arrives.
+@pytest.mark.parametrize("leave", ["saveProgress(true)", "saveProgress()", "beaconAccepts = false; saveProgress(true)"])
+def test_reopening_a_book_before_its_last_save_arrives_resumes_from_it(leave):
+    steps = f"""scrollRestored = true; main.scrollTop = 700; {leave}; scrollRestored = false; main.scrollTop = 0; sent.length = 0;
+        lastSavedProgress = inFlightSave = null; restoreScrollPosition(); await settled(); const direct = main.scrollTop;
+        await load(); saveProgress(true)"""
+    assert open_chapter(steps, "[direct, sent.map(s => s[1])]") == [700, [0.7]]
+
+
+@pytest.mark.parametrize("sent, expected", [
+    ("{ book: 'b', chapter_index: 0, scroll_percent: 0.7, sentAt: Date.now() - 20000 }", 0.7),
+    # Long since arrived, so another device may have saved a newer one.
+    ("{ book: 'b', chapter_index: 0, scroll_percent: 0.7, sentAt: Date.now() - 40000 }", 0.2),
+    ("{ book: 'b', chapter_index: 0, scroll_percent: 0.7, sentAt: Date.now() + 40000 }", 0.2),  # the clock was changed
+    ("{ book: 'other', chapter_index: 0, scroll_percent: 0.7, sentAt: Date.now() }", 0.2),
+    ("null", 0.2),
+])
+def test_only_a_position_just_sent_for_this_book_replaces_the_embedded_one(sent, expected):
+    steps = f"stored.readerSentProgress = JSON.stringify({sent})"
+    assert open_chapter(steps, "getKnownProgress().scroll_percent") == expected
+
+
+@pytest.mark.parametrize("sent", ["damaged", None])
+def test_without_a_usable_sent_position_the_embedded_one_is_used(sent):
+    steps = "" if sent is None else f"stored.readerSentProgress = '{sent}'"
+    assert open_chapter(steps, "getKnownProgress().scroll_percent") == 0.2
+
+
+def test_saving_and_opening_work_without_storage():
+    steps = """Object.defineProperty(globalThis, 'localStorage', { get() { throw new Error('denied'); } });
+        restoreScrollPosition(); await settled(); const direct = main.scrollTop; await load(); scrollBy(100); saveProgress(true)"""
+    assert open_chapter(steps, "[direct, sent]") == [200, [["beacon", 0.3]]]
+
+
 @pytest.mark.parametrize("scroll", [5, 15, 600])
 def test_scrolling_does_not_cancel_the_requested_position(scroll):
     # Focusing a note's editor scrolls the page a little, which looks just like the reader doing it.
@@ -377,25 +414,40 @@ LATE_NOTES = """notesPending = true; let showNotes;
     highlightsReady = new Promise(resolve => { showNotes = async (height = 2100) => {
         growTo(height); notesPending = false; resolve(); await settled();
     }; });
-    scrollRestored = true; scrollBy(1000); saveProgress(); saveProgress(true)"""
+    scrollRestored = true; scrollBy(1000); saveProgress()"""
 
 
 def test_the_end_of_a_book_is_not_saved_before_its_notes_are_shown():
     # That would mark the book completed for good.
     assert open_chapter(LATE_NOTES, "[getScrollPercent(), sent]") == [1, []]
-    assert open_chapter(f"{LATE_NOTES}; await showNotes()", "sent") == [["fetch", 0.5], ["beacon", 0.5]]
+    assert open_chapter(f"{LATE_NOTES}; await showNotes()", "sent") == [["fetch", 0.5]]
+    assert open_chapter(f"{LATE_NOTES}; await showNotes(1100)", "sent") == [["fetch", 1]]
 
 
-def test_the_end_of_a_book_is_saved_once_its_notes_are_shown():
-    # A save made on hiding the page stays one that outlives it.
-    assert open_chapter(f"{LATE_NOTES}; await showNotes(1100)", "sent") == [["fetch", 1], ["beacon", 1]]
+@pytest.mark.parametrize("height, percent", [
+    (2100, 0.5),
+    (1100, 1),  # e.g. in a box of fixed height: this really is the end
+])
+def test_leaving_the_end_of_a_book_before_its_notes_are_shown_saves_the_position_among_them(height, percent):
+    steps = f"""{LATE_NOTES}; const laidOut = [];
+        READER.highlights = [{{ id: 'a', note: 'n' }}, {{ id: 'b', note: ' ' }}, {{ id: 'made', note: 'here' }}];
+        Object.assign(globalThis, {{
+            loadedHighlights: [{{ id: 'made' }}],
+            applyHighlightsToDOM(list) {{ laidOut.push(...list.map(h => h.id)); growTo({height}); }},
+            removeInlineNote(id) {{ laidOut.push('-' + id); }}, unwrapHighlightMarks() {{ growTo(1100); }},
+        }});
+        saveProgress(true); saveProgress(true)"""
+    result = "[sent, laidOut.slice(0, 2), main.scrollHeight, main.scrollTop]"
+    assert open_chapter(steps, result) == [[["beacon", percent]], ["a", "-a"], 1100, 1000]
+    # Unless the page lives on, when the position is the same with the notes themselves.
+    assert open_chapter(f"{steps}; await showNotes({height})", "sent") == [["beacon", percent]]
 
 
 def test_other_positions_are_saved_while_notes_are_pending():
     # Stalled highlights may not hold up saving where the reader is.
     assert open_chapter(f"{LATE_NOTES}; scrollBy(-300); saveProgress()", "sent") == [["fetch", 0.7]]
     # Nor does the end of an earlier chapter complete the book.
-    assert open_chapter(LATE_NOTES, "sent", chapters=2) == [["fetch", 1], ["beacon", 1]]
+    assert open_chapter(LATE_NOTES, "sent", chapters=2) == [["fetch", 1]]
 
 
 @pytest.mark.parametrize("referrer, expected", [("https://host/x/read/100%/1", False), ("https://host/x/", True)])
@@ -408,6 +460,8 @@ def test_book_names_that_are_not_valid_url_escapes(referrer, expected):
 SECTIONS = """
         const observed = new Map(), captured = [];
         globalThis.ResizeObserver = class { constructor(f) { this.f = f; } observe(el) { observed.set(el, this.f); } };
+        globalThis.MutationObserver = class { constructor(f) { this.f = f; } observe(el, options) { observed.set(options, this.f); } };
+        const mutated = () => observed.forEach((f, options) => { if (options.childList && options.subtree) f(); });
         READER.chapterHref = 'c';
         const container = {}, content = {
             parentElement: container, addEventListener: (type, f, capture) => { document[`on${type}`] = f; if (capture) captured.push(type); },
@@ -455,6 +509,13 @@ def test_scroll_spy_follows_anchors_moved_by_typography():
         applyFontSettings(); tops.b -= 31;
         seen.push(scrollTo(460))"""
     assert open_chapter(steps, "seen") == ["a", "b", "a", "b"]
+
+
+def test_scroll_spy_follows_anchors_moved_by_notes_in_a_box():
+    # Late highlights bring a note above "b", in a box of fixed height: nothing is resized.
+    steps = f"""{SECTIONS}; const seen = [scrollTo(400), scrollTo(480)]; tops.b += 100; mutated();
+        const scheduled = frames.length; nextFrame(); seen.push(active, scrollTo(490), scrollTo(580))"""
+    assert open_chapter(steps, "[seen, scheduled, frames.length]") == [["a", "b", "a", "a", "b"], 1, 0]
 
 
 def test_scroll_spy_follows_anchors_in_a_box_that_scrolls():
