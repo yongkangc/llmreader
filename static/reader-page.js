@@ -198,12 +198,12 @@ function findActiveSection(sections, position) {
 
 // Scroll-spy: keep the TOC in sync with the section being read when one file
 // holds several TOC entries (e.g. a whole book in a single chapter).
+let sectionOffsetsStale = true;
 function setupTocScrollSpy() {
     const main = document.getElementById('main');
     if (!main) return;
 
     let sections = null;
-    let offsetsStale = true;
     function collectSections() {
         sections = [];
         document.querySelectorAll('.toc-link[data-href]').forEach(link => {
@@ -219,7 +219,7 @@ function setupTocScrollSpy() {
         const origin = main.getBoundingClientRect().top - main.scrollTop;
         for (const section of sections) section.top = section.el.getBoundingClientRect().top - origin;
         sections.sort((a, b) => a.top - b.top); // stable: TOC order breaks ties
-        offsetsStale = false;
+        sectionOffsetsStale = false;
     }
 
     let ticking = false;
@@ -228,7 +228,7 @@ function setupTocScrollSpy() {
         ticking = false;
         if (sections === null) collectSections();
         if (sections.length < 2) return;
-        if (offsetsStale) measureSections();
+        if (sectionOffsetsStale) measureSections();
 
         const active = findActiveSection(sections, main.scrollTop + main.clientHeight * 0.25)?.link;
         if (!active) return;
@@ -241,7 +241,7 @@ function setupTocScrollSpy() {
 
     // Anchors move when typography, images, notes or the window resize the chapter, and
     // when the search results above it resize the container around both.
-    const resizeObserver = new ResizeObserver(() => { offsetsStale = true; });
+    const resizeObserver = new ResizeObserver(() => { sectionOffsetsStale = true; });
     const content = document.getElementById('chapterContent');
     [main, content.parentElement, content].forEach(el => resizeObserver.observe(el));
 
@@ -1543,6 +1543,8 @@ function openInlineEditor(noteEl, highlightId) {
 
     noteEl.classList.add('editing');
     activeInlineEditor = noteEl;
+    // Switching notes can move sections between them without changing the chapter's height
+    sectionOffsetsStale = true;
 
     const textarea = noteEl.querySelector('.inline-note-textarea');
     const highlight = findHighlightById(highlightId);
@@ -1997,27 +1999,39 @@ async function openLink(linkJump) {
     await Promise.race([jumped, openingSuperseded, timeout]);
 }
 
+// Wait until no note is being edited, or the reader goes elsewhere.
+async function editorClosed() {
+    while (activeInlineEditor && !latestJump) {
+        await Promise.race([new Promise(resolve => { onEditorClosed = resolve; }), openingSuperseded]);
+    }
+}
+
 // The page is ready for reading, but highlights aren't in yet, and their notes make the
-// chapter longer. Go to the same percentage again then, unless the page was scrolled.
+// chapter longer. Go to the same percentage again then, unless the reader scrolled.
+// Resolves when either happens; until then the page's own percentage means nothing
+// (without the notes there may be nothing to scroll), so it must not be saved.
 async function restoreBeforeLoad(percent) {
     const mainContainer = document.getElementById('main');
     const { top, range } = scrollToPercent(percent);
-    let scrolled = false;
-    const onScroll = () => { scrolled ||= Math.abs(mainContainer.scrollTop - top) > 2; };
+    let onScroll;
+    const scrolled = new Promise(resolve => {
+        onScroll = () => {
+            if (!activeInlineEditor && Math.abs(mainContainer.scrollTop - top) > 2) resolve();
+        };
+    });
     mainContainer.addEventListener('scroll', onScroll, { passive: true });
-    await highlightsReady;
+    const notesShown = highlightsReady.then(editorClosed).then(() => true);
+    const settled = await Promise.race([notesShown, scrolled, openingSuperseded]);
     mainContainer.removeEventListener('scroll', onScroll);
     const grew = mainContainer.scrollHeight - mainContainer.clientHeight !== range;
-    if (grew && !scrolled && !latestJump && !activeInlineEditor) scrollToPercent(percent);
+    if (settled && grew && !latestJump) scrollToPercent(percent);
 }
 
 async function restoreAfterLoad() {
     await pageLoaded;
     const progress = await Promise.race([loadSavedProgress(), openingSuperseded]);
     // Don't scroll away from a note being edited. Nothing is saved in the meantime.
-    while (activeInlineEditor && !latestJump) {
-        await Promise.race([new Promise(resolve => { onEditorClosed = resolve; }), openingSuperseded]);
-    }
+    await editorClosed();
     if (!latestJump && isSavedHere(progress)) scrollToPercent(progress.scroll_percent);
 }
 
@@ -2029,7 +2043,7 @@ function isSavedHere(progress) {
 async function restoreScrollPosition(linkJump) {
     if (linkJump) await openLink(linkJump);
     else if (!canRestoreBeforeLoad()) await restoreAfterLoad();
-    else if (isSavedHere(READER.savedProgress)) restoreBeforeLoad(READER.savedProgress.scroll_percent);
+    else if (isSavedHere(READER.savedProgress)) await restoreBeforeLoad(READER.savedProgress.scroll_percent);
 
     await pageLoaded;
     if (linkJump || latestJump) {

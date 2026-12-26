@@ -11,7 +11,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "static" / "reader-page.js"
 FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "findActiveSection",
              "progressPayload", "saveProgress", "saveReopenedPage", "scrollToPercent",
              "canRestoreBeforeLoad", "loadSavedProgress", "scrollSettled", "openLink", "isSavedHere",
-             "restoreBeforeLoad", "restoreAfterLoad", "restoreScrollPosition",
+             "editorClosed", "restoreBeforeLoad", "restoreAfterLoad", "restoreScrollPosition",
              "trackScrollRatio", "keepPositionOnResize", "cameFromOutsideBook", "findLinkJump",
              "setupTocScrollSpy", "collectSearchRuns", "highlightInChapter",
              "clearInChapterHighlights", "markCurrentMatch", "refreshSearchMatches",
@@ -82,7 +82,7 @@ FAKE_PROGRESS_PAGE = """
 const READER = { root: '', savedProgress: { chapter_index: 0, scroll_percent: 0.2 } }, bookId = 'b', chapterIndex = 0, totalChapters = 1;
 let scrollRestored = true, lastSavedProgress = null, inFlightSave = null;
 let position = 0.1, beaconAccepts = true;
-let activeInlineEditor = null, onEditorClosed = () => {}, latestJump = null, supersedeOpening;
+let sectionOffsetsStale = true, activeInlineEditor = null, onEditorClosed = () => {}, latestJump = null, supersedeOpening;
 const openingSuperseded = new Promise(resolve => { supersedeOpening = resolve; });
 const sent = [], requests = [];
 console.error = () => {};
@@ -300,9 +300,24 @@ def test_highlights_without_notes_do_not_scroll_again():
     assert open_chapter(steps, "main.scrollTop") == 450
 
 
-def test_stalled_highlights_do_not_block_saving():
-    steps = "restoreScrollPosition(null); await load(); scrollBy(100); saveProgress(true)"
+def test_nothing_is_saved_until_late_notes_arrive_or_the_reader_scrolls():
+    # Without its notes the chapter fits the window, so its own position is 0%.
+    steps = "main.scrollHeight = 100; restoreScrollPosition(null); await load(); saveProgress(); saveProgress(true)"
+    assert open_chapter(steps, "sent") == []
+    arrive = "main.scrollHeight = 1100; await showHighlights(); saveProgress(true)"
+    assert open_chapter(f"{steps}; {arrive}", "[main.scrollTop, sent]") == [200, [["beacon", 0.2]]]
+    # A highlight just made can be edited before the others arrive.
+    steps = f"{NOTE}; {steps}; openInlineEditor(note, 'h'); {arrive}"
+    assert open_chapter(steps, "[main.scrollTop, sent]") == [0, []]
+    steps += "; closeInlineEditor(note, true); await settled(); saveProgress(true)"
+    assert open_chapter(steps, "[main.scrollTop, sent]") == [200, [["beacon", 0.2]]]
+
+
+def test_stalled_highlights_do_not_block_saving_once_the_reader_scrolls():
+    steps = "restoreScrollPosition(null); await load(); scrollBy(100); await settled(); saveProgress(true)"
     assert open_chapter(steps, "sent") == [["beacon", 0.3]]
+    # Notes arriving after that leave the page alone.
+    assert open_chapter(steps + "; main.scrollHeight = 2100; await showHighlights()", "main.scrollTop") == 300
 
 
 # Each kind of link, and the jump it depends on.
@@ -350,8 +365,8 @@ def test_jump_settles_without_scrollend_once_the_position_is_still():
     assert open_chapter(steps, "[whileMoving, done]") == [False, True]
 
 
-def test_scroll_spy_follows_anchors_moved_by_search_results():
-    steps = """
+# A chapter with sections "a" at the top and "b" 500px down.
+SECTIONS = """
         const observed = new Map();
         globalThis.ResizeObserver = class { constructor(f) { this.f = f; } observe(el) { observed.set(el, this.f); } };
         READER.chapterHref = 'c';
@@ -366,11 +381,24 @@ def test_scroll_spy_follows_anchors_moved_by_search_results():
         main.contains = () => true;
         main.getBoundingClientRect = () => ({ top: 0 });
         setupTocScrollSpy();
-        const scrollTo = top => { main.scrollTop = top; emit('scroll'); nextFrame(); return active; };
+        const scrollTo = top => { main.scrollTop = top; emit('scroll'); nextFrame(); return active; }"""
+
+
+def test_scroll_spy_follows_anchors_moved_by_search_results():
+    steps = f"""{SECTIONS};
         const seen = [scrollTo(400), scrollTo(480)];
         tops.b += 300; observed.get(container)(); // the search panel opens above the chapter
         seen.push(scrollTo(490), scrollTo(780))"""
     assert open_chapter(steps, "seen") == ["a", "b", "a", "b"]
+
+
+def test_scroll_spy_follows_anchors_moved_by_switching_notes():
+    # From a note above "b" to an equally tall one below it: nothing is resized.
+    steps = f"""{NOTE}; {SECTIONS}; openInlineEditor(note, 'h');
+        const seen = [scrollTo(400), scrollTo(480)];
+        openInlineEditor(makeNote(), 'i'); tops.b -= 100;
+        seen.push(scrollTo(400), scrollTo(300))"""
+    assert open_chapter(steps, "seen") == ["a", "b", "b", "a"]
 
 
 def test_resize_before_any_scroll_event_keeps_the_restored_position():
