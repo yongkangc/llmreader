@@ -1562,6 +1562,7 @@ function openInlineEditor(noteEl, highlightId) {
 
     noteEl.classList.add('editing');
     activeInlineEditor = noteEl;
+    lastScrollInput = -Infinity; // revealing this editor isn't the scrolling before it
     // Switching notes can move sections between them without changing the chapter's height
     sectionOffsetsStale = true;
 
@@ -1996,8 +1997,27 @@ function findLinkJump({ search, highlight, anchor }) {
     return window.location.hash ? anchor : null;
 }
 
-// The reader scrolling before `pending` settles supersedes what is waiting for it. Not
-// while editing a note, which can nudge the page.
+// Editing a note can move the page by itself (revealing the editor, typing), so scrolling
+// then only counts as the reader's right after they used the wheel, touch or keys.
+let lastScrollInput = -Infinity;
+function watchScrollingWhileEditing() {
+    const mainContainer = document.getElementById('main');
+    const onInput = event => {
+        // Keys in the note move its caret
+        if (event.type !== 'keydown' || !event.target.closest?.('textarea')) lastScrollInput = performance.now();
+    };
+    mainContainer.addEventListener('wheel', onInput, { passive: true });
+    mainContainer.addEventListener('touchmove', onInput, { passive: true });
+    document.addEventListener('keydown', onInput);
+    mainContainer.addEventListener('scroll', () => {
+        const isReader = performance.now() - lastScrollInput < 500;
+        if (activeInlineEditor && isReader && !latestJump) startReaderJump('scroll');
+    }, { passive: true });
+}
+watchScrollingWhileEditing();
+
+// The reader scrolling before `pending` settles supersedes what is waiting for it. While
+// editing a note, watchScrollingWhileEditing decides instead.
 function yieldToScrolling(pending) {
     const mainContainer = document.getElementById('main');
     const top = mainContainer.scrollTop;

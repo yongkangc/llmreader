@@ -10,7 +10,7 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[1] / "static" / "reader-page.js"
 FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "findActiveSection",
              "progressPayload", "saveProgress", "saveReopenedPage", "scrollToPercent",
-             "canRestoreBeforeLoad", "loadSavedProgress", "scrollSettled", "yieldToScrolling", "openLink", "isSavedHere",
+             "canRestoreBeforeLoad", "loadSavedProgress", "scrollSettled", "watchScrollingWhileEditing", "yieldToScrolling", "openLink", "isSavedHere",
              "editorClosed", "restoreSavedPosition", "restoreScrollPosition",
              "trackScrollRatio", "keepPositionOnResize", "cameFromOutsideBook", "findLinkJump",
              "setupTocScrollSpy", "collectSearchRuns", "highlightInChapter",
@@ -82,7 +82,7 @@ FAKE_PROGRESS_PAGE = """
 const READER = { root: '', savedProgress: { chapter_index: 0, scroll_percent: 0.2 }, chapterIndex: 0 }, bookId = 'b', chapterIndex = 0, totalChapters = 1;
 let scrollRestored = true, highlightsSettled = true, lastSavedProgress = null, inFlightSave = null;
 let position = 0.1, beaconAccepts = true;
-let sectionOffsetsStale = true, activeInlineEditor = null, onEditorClosed = () => {}, latestJump = null, supersedeOpening;
+let lastScrollInput = -Infinity, sectionOffsetsStale = true, activeInlineEditor = null, onEditorClosed = () => {}, latestJump = null, supersedeOpening;
 const openingSuperseded = new Promise(resolve => { supersedeOpening = resolve; });
 const sent = [], requests = [];
 console.error = () => {};
@@ -222,7 +222,7 @@ const main = {
     addEventListener(type, f) { (listeners[type] ??= []).push(f); },
     removeEventListener(type, f) { listeners[type] = (listeners[type] ?? []).filter(g => g !== f); },
 };
-const emit = type => (listeners[type] ?? []).slice().forEach(f => f());
+const emit = (type, target = {}) => (listeners[type] ?? []).slice().forEach(f => f({ type, target }));
 const animate = () => {
     if (main.animation !== null) main.scrollTop = main.animation;
     main.animation = null;
@@ -230,9 +230,10 @@ const animate = () => {
 };
 const scrollBy = delta => { main.scrollTop += delta; emit('scroll'); };
 const growTo = height => { main.scrollHeight = height; emit('scroll'); };
-const document = { getElementById: () => main, wasDiscarded: false, referrer: 'https://host/x/' };
+const document = { getElementById: () => main, addEventListener: main.addEventListener, wasDiscarded: false, referrer: 'https://host/x/' };
 let navigationType = 'navigate';
-Object.defineProperty(globalThis, 'performance', { value: { getEntriesByType: () => [{ type: navigationType }] } });
+Object.defineProperty(globalThis, 'performance', { value: { getEntriesByType: () => [{ type: navigationType }], now: () => now } });
+let now = 1000;
 const window = { location: { hash: '', search: '', href: 'https://host/x/read/b%20k/0?search=a#s' } };
 const updateReadingProgress = () => {};
 let scrollRatio = null, resizing = false, frames = [];
@@ -461,6 +462,37 @@ def test_editing_a_note_postpones_the_saved_position(before_load):
     assert open_chapter(steps, "[main.scrollTop, sent]") == [40, [["read"]]]
     steps += "; closeInlineEditor(other, true); await settled(); saveProgress(true)"
     assert open_chapter(steps, "[getScrollPercent(), sent]") == [0.7, [["read"], ["beacon", 0.7]]]
+
+
+@pytest.mark.parametrize("before_load", [True, False])
+@pytest.mark.parametrize("input_", ["emit('wheel')", "emit('touchmove')", "emit('keydown')"])
+def test_scrolling_on_purpose_while_editing_a_note_wins(input_, before_load):
+    edit = f"openInlineEditor(note, 'h'); {input_}; now += 50; scrollBy(300); await settled()"
+    opening = f"{edit}; await load()" if before_load else f"await load(); {edit}"
+    steps = f"""{NOTE}; watchScrollingWhileEditing(); media = {{}}; restoreScrollPosition(null); {opening};
+        await {POSITION}; saveProgress(true)"""
+    assert open_chapter(steps, "sent") == [["read"], ["beacon", 0.3]]  # with the note still open
+    assert open_chapter(f"{steps}; closeInlineEditor(note, true); await settled()", "main.scrollTop") == 300
+
+
+@pytest.mark.parametrize("before_scrolling", [
+    "",
+    "emit('keydown', { closest: () => note })",  # typing
+    "emit('wheel'); now += 2000",
+    "closeInlineEditor(note, true); emit('wheel'); openInlineEditor(note, 'h')",
+])
+def test_editor_movement_is_not_mistaken_for_scrolling(before_scrolling):
+    steps = f"""{NOTE}; watchScrollingWhileEditing(); media = {{}}; restoreScrollPosition(null);
+        openInlineEditor(note, 'h'); {before_scrolling}; scrollBy(40); await load(); await {POSITION};
+        saveProgress(true); closeInlineEditor(note, true); await settled(); saveProgress(true)"""
+    assert open_chapter(steps, "[main.scrollTop, sent]") == [700, [["read"], ["beacon", 0.7]]]
+
+
+def test_scrolling_on_purpose_while_editing_a_note_supersedes_a_pending_link():
+    steps = f"""{NOTE}; watchScrollingWhileEditing(); window.location.hash = '#highlight-x';
+        restoreScrollPosition(linkJump); await load(); openInlineEditor(note, 'h'); scrollBy(40);
+        saveProgress(true); emit('wheel'); scrollBy(260); await settled(); saveProgress(true)"""
+    assert open_chapter(steps, "sent") == [["beacon", 0.3]]
 
 
 @pytest.mark.parametrize("saved", ["chapter_index: 1, scroll_percent: 0.7", "chapter_index: 0, scroll_percent: 0"])
