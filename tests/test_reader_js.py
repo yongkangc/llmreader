@@ -11,7 +11,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "static" / "reader-page.js"
 FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "findActiveSection",
              "progressPayload", "saveProgress", "saveOpenedChapter", "getRangeOffsets", "createRangeFromOffsets", "getTextNodesInRange", "applyFontSettings", "saveReopenedPage", "scrollToPercent",
              "loadSavedProgress", "isSavedHere",
-             "overallPercentFor", "linksToSpot", "restoreScrollPosition",
+             "overallPercentFor", "linksToSpot", "chapterFitsWindow", "waitUntilScrollable", "restoreScrollPosition",
              "trackScrollRatio", "keepPositionOnResize",
              "setupTocScrollSpy", "collectSearchRuns", "highlightInChapter",
              "clearInChapterHighlights", "markCurrentMatch", "refreshSearchMatches",
@@ -84,7 +84,7 @@ let totalChapters = 1;
 let scrollRestored = true, lastSavedProgress = null, inFlightSave = null;
 let position = 0.1, beaconAccepts = true;
 const UNCACHED = { cache: 'no-store' };
-let sectionOffsetsStale = true, activeInlineEditor = null, notesPending = false, highlightsReady = Promise.resolve();
+let LIVE_TOC_SECTIONS = 1, sectionOffsetsStale = true, activeInlineEditor = null, notesPending = false, highlightsReady = Promise.resolve();
 const sectionWeights = null;
 const sent = [], requests = [];
 console.error = () => {};
@@ -254,7 +254,10 @@ const animate = () => {
 const scrollBy = delta => { main.scrollTop += delta; emit('scroll'); };
 const growTo = height => { main.scrollHeight = height; };
 const document = { getElementById: () => main };
-const window = { location: { hash: '', search: '', href: 'https://host/x/read/b%20k/0?search=a#s' } };
+const window = {
+    location: { hash: '', search: '', href: 'https://host/x/read/b%20k/0?search=a#s' },
+    addEventListener: (type, f) => main.addEventListener(type, f), removeEventListener: (type, f) => main.removeEventListener(type, f),
+};
 const updateReadingProgress = () => {};
 let scrollRatio = null, resizing = false, frames = [];
 const requestAnimationFrame = f => frames.push(f);
@@ -339,6 +342,15 @@ def test_a_chapter_that_needs_its_notes_to_scroll_keeps_its_saved_position():
     assert open_chapter(steps % 0, "sent") == [["read"]]
     assert open_chapter(f"{steps % 0}; await showNotes(); saveProgress(true)", "[main.scrollTop, sent]") \
         == [400, [["read"], ["beacon", 0.4]]]
+    # Rotating the phone can make it scroll as well,
+    rotated = f"{steps % 0}; growTo(300); emit('resize'); await settled()"
+    assert open_chapter(rotated, "[main.scrollTop, scrollRestored]") == [80, True]
+    # and from then on the reader decides.
+    assert open_chapter(f"{rotated}; scrollBy(-35); await showNotes(); saveProgress(true)", "[main.scrollTop, sent.length, listeners]") \
+        == [45, 2, {"resize": [], "scroll": []}]
+    assert open_chapter(f"{steps % 0}; growTo(300); scrollBy(45); await showNotes()", "[main.scrollTop, scrollRestored]") == [45, True]
+    # Not if it still fits, which would be saved as 0%.
+    assert open_chapter(f"{steps % 0}; emit('resize'); await settled(); saveProgress(true)", "sent") == [["read"]]
     # Opening another chapter than the saved one is recorded without waiting.
     assert open_chapter(steps % 1, "sent") == [["read"], ["beacon", 0]]
 
@@ -376,7 +388,7 @@ def test_other_positions_are_saved_while_notes_are_pending():
     assert open_chapter(LATE_NOTES, "sent", chapters=2) == [["fetch", 1]]
 
 
-# A chapter with sections "a" at the top and "b" 500px down.
+# A chapter with sections "a" at the top and "b" 500px down, too many to measure on every scroll.
 SECTIONS = """
         const observed = new Map(), captured = [];
         globalThis.ResizeObserver = class { constructor(f) { this.f = f; } observe(el) { observed.set(el, this.f); } };
@@ -389,7 +401,7 @@ SECTIONS = """
         let active;
         const anchors = {};
         let measured = 0;
-        for (const id in tops) anchors[id] = { getBoundingClientRect: () => { measured++; return { top: tops[id] - main.scrollTop }; } };
+        for (const id in tops) anchors[id] = { getClientRects: () => [{}], getBoundingClientRect: () => { measured++; return { top: tops[id] - main.scrollTop }; } };
         globalThis.getComputedStyle = el => ({ position: el.position ?? 'static', overflowY: el.overflowY ?? 'visible' });
         document.getElementById = id => ({ main, chapterContent: content, ...anchors })[id];
         document.querySelectorAll = () => ['a', 'b'].map(id => ({ id, href: `c#${id}` }));
@@ -469,6 +481,21 @@ def test_scrolling_past_ordinary_headings_measures_them_once():
     # Nor does a wrapper that clips but has nothing to scroll matter.
     steps = f"{SECTIONS}; anchors.a.position = 'relative'; anchors.a.parentElement = {{ overflowY: 'hidden', scrollHeight: 9, clientHeight: 9 }}; const seen = [900, 600, 400, 480].map(scrollTo)"
     assert open_chapter(steps, "[seen, measured]") == [["b", "b", "a", "b"], 2]
+
+
+def test_a_few_headings_are_measured_on_every_scroll():
+    # So whatever moves them needs no event.
+    steps = f"{SECTIONS}; LIVE_TOC_SECTIONS = 2; const seen = [scrollTo(400), scrollTo(480)]; tops.b += 689; seen.push(scrollTo(500), scrollTo(1180))"
+    assert open_chapter(steps, "[seen, measured]") == [["a", "b", "a", "b"], 8]
+
+
+@pytest.mark.parametrize("nested", ["", "anchors.a.parentElement = anchors.b;"])  # "b" was already looked at as "a"'s parent
+def test_scroll_spy_never_keeps_the_offset_of_an_anchor_without_a_box(nested):
+    # E.g. display: contents. It measures as the window's top wherever the page is scrolled to.
+    steps = f"""{SECTIONS}; {nested} anchors.b.getClientRects = () => []; main.getBoundingClientRect = () => ({{ top: 50 }});
+        anchors.a.getBoundingClientRect = () => ({{ top: 60 - main.scrollTop }}); tops.b = 0;
+        const seen = []; for (const top of [500, 400, 20]) {{ tops.b = top; seen.push(scrollTo(top)); }}"""
+    assert open_chapter(steps, "seen") == ["b", "b", "a"]
 
 
 def test_headings_pinned_at_the_same_spot_pick_the_first_in_the_toc():

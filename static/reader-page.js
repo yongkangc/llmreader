@@ -177,6 +177,10 @@ function findActiveSection(sections, position) {
     return sections[index] || null;
 }
 
+// Up to this many sections are simply measured on every update. Beyond that their offsets
+// are kept until something moves them.
+const LIVE_TOC_SECTIONS = 100;
+
 // Scroll-spy: keep the TOC in sync with the section being read when one file
 // holds several TOC entries (e.g. a whole book in a single chapter).
 let sectionOffsetsStale = true;
@@ -195,7 +199,7 @@ function setupTocScrollSpy() {
         });
     }
 
-    // Offsets within the scrolled content, so scrolling itself measures nothing.
+    // Offsets within the scrolled content, so scrolling itself doesn't change them.
     function measureSections() {
         const origin = main.getBoundingClientRect().top - main.scrollTop;
         for (const section of sections) section.top = section.el.getBoundingClientRect().top - origin;
@@ -204,10 +208,12 @@ function setupTocScrollSpy() {
     }
 
     // Whether scrolling can move a section's anchor within the content: it is pinned to the
-    // window (or inside something that is), or in a box that scrolls by itself.
+    // window (or inside something that is), or in a box that scrolls by itself. Or it has no
+    // layout box (display: none or contents), which measures as the window's top.
     function hasMovingSection() {
         const checked = new Set([main, document.getElementById('chapterContent')]);
         return sections.some(({ el }) => {
+            if (el.getClientRects().length === 0) return true;
             for (let e = el; e && !checked.has(e); e = e.parentElement) {
                 checked.add(e);
                 const { position, overflowY } = getComputedStyle(e);
@@ -225,7 +231,7 @@ function setupTocScrollSpy() {
         ticking = false;
         if (sections === null) collectSections();
         if (sections.length < 2) return;
-        if (sectionOffsetsStale) alwaysMeasure = hasMovingSection();
+        if (sectionOffsetsStale) alwaysMeasure = sections.length <= LIVE_TOC_SECTIONS || hasMovingSection();
         if (sectionOffsetsStale || alwaysMeasure) measureSections();
 
         const active = findActiveSection(sections, main.scrollTop + main.clientHeight * 0.25)?.link;
@@ -2005,6 +2011,29 @@ function linksToSpot() {
     return !!window.location.hash || new URLSearchParams(window.location.search).has('search');
 }
 
+function chapterFitsWindow() {
+    const main = document.getElementById('main');
+    return main.scrollHeight <= main.clientHeight;
+}
+
+// Wait for late notes to make a chapter that fits the window scrollable, or for a resize
+// (e.g. rotating the phone) to. Resolves to true if the reader has scrolled by then.
+function waitUntilScrollable() {
+    return new Promise(resolve => {
+        const onResize = () => { if (!chapterFitsWindow()) finish(false); };
+        const onScroll = () => finish(true);
+        const main = document.getElementById('main');
+        function finish(hasScrolled) {
+            window.removeEventListener('resize', onResize);
+            main.removeEventListener('scroll', onScroll);
+            resolve(hasScrolled);
+        }
+        window.addEventListener('resize', onResize);
+        main.addEventListener('scroll', onScroll);
+        highlightsReady.then(() => finish(false));
+    });
+}
+
 async function restoreScrollPosition() {
     await pageLoaded;
     const progress = linksToSpot() ? null : await loadSavedProgress();
@@ -2012,9 +2041,8 @@ async function restoreScrollPosition() {
         // Notes make the chapter longer. They usually arrive about now, but may be late.
         await Promise.race([highlightsReady, new Promise(resolve => setTimeout(resolve, 100))]);
         // Without them the chapter may even fit the window, which would be saved as 0%
-        const main = document.getElementById('main');
-        if (notesPending && main.scrollHeight <= main.clientHeight) await highlightsReady;
-        if (!linksToSpot()) scrollToPercent(progress.scroll_percent);
+        const hasScrolled = notesPending && chapterFitsWindow() && await waitUntilScrollable();
+        if (!hasScrolled && !linksToSpot()) scrollToPercent(progress.scroll_percent);
     }
     scrollRestored = true;
 }
