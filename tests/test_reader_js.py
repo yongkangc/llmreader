@@ -457,6 +457,15 @@ def test_scroll_spy_follows_anchors_moved_by_typography():
     assert open_chapter(steps, "seen") == ["a", "b", "a", "b"]
 
 
+def test_scroll_spy_follows_anchors_in_a_box_that_scrolls():
+    # The box above moves "b" up in three steps within a frame, then "b" stays put.
+    steps = f"""{SECTIONS}; const seen = [scrollTo(300)]; measured = 0;
+        for (let i = 0; i < 3; i++) {{ tops.b -= 60; document.onscroll(); }}
+        const scheduled = frames.length; nextFrame(); seen.push(active, scrollTo(310), scrollTo(300))"""
+    assert open_chapter(steps, "[seen, captured.includes('scroll'), scheduled, measured, frames.length]") \
+        == [["a", "b", "b", "b"], True, 1, 2, 0]
+
+
 @pytest.mark.parametrize("position", ["sticky", "-webkit-sticky", "fixed"])
 @pytest.mark.parametrize("pinned", ["anchors.b", "(anchors.b.parentElement = {})"])
 def test_scroll_spy_follows_pinned_headings(pinned, position):
@@ -487,7 +496,7 @@ def test_scroll_spy_follows_anchors_moved_by_opening_details(scrolled_first):
     steps = f"""{SECTIONS}; const seen = [scrollTo(400), scrollTo(480), scrollTo(400)]; tops.b -= 100;
         {"; ".join([scroll, toggle] if scrolled_first else [toggle, scroll])}"""
     assert open_chapter(steps, "[seen, captured, frames.length]") \
-        == [["a", "b", "a", "a" if scrolled_first else "b", "b"], ["toggle"], 0]
+        == [["a", "b", "a", "a" if scrolled_first else "b", "b"], ["toggle", "scroll"], 0]
 
 
 def test_scroll_spy_checks_again_after_a_resize_that_also_scrolled():

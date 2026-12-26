@@ -254,8 +254,10 @@ function setupTocScrollSpy() {
     [main, content.parentElement, content].forEach(el => resizeObserver.observe(el));
     // Switching notes can move them too without changing the chapter's height
     content.addEventListener('focusin', () => { sectionOffsetsStale = true; });
-    // So can opening one <details> that closes another. These events don't bubble.
+    // So can opening one <details> that closes another, or scrolling a box in the chapter
+    // (not #main, which is around it). These events don't bubble.
     content.addEventListener('toggle', onLayoutChange, true);
+    content.addEventListener('scroll', onLayoutChange, true);
 
     function revealLinkIfHidden(link) {
         const sidebar = document.getElementById('sidebar');
