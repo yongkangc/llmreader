@@ -18,7 +18,7 @@ FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "fin
              "openInlineEditor", "closeInlineEditor", "lowercaseWithOffsets",
              "scrollToCurrentMatch", "jumpToAnchor", "scrollToAnchor",
              "performSearch", "restoreSearch", "decodeEscapes", "findAnchorTarget", "findAndGo",
-             "loadHighlights", "fetchHighlights", "newestHighlightAt", "addHighlightMarkListeners", "createHighlightInstant", "upsertLoadedHighlight", "findHighlightById",
+             "loadHighlights", "showEditedNote", "fetchHighlights", "newestHighlightAt", "addHighlightMarkListeners", "createHighlightInstant", "upsertLoadedHighlight", "findHighlightById",
              "removeHighlightLocally", "saveInlineNoteToServer", "normalizeHighlightTags"]
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
@@ -820,6 +820,13 @@ def test_picking_the_current_section_again_jumps_again(href, anchor):
 HIGHLIGHTS = """
     globalThis.loadedHighlights = []; globalThis.crossChapterResults = null;
     const marks = [], suggest = [], metadata = {};
+    let shown = null, draft = null; // the text of the note on the page, and in its editor if that is open
+    const textarea = { get value() { return draft; }, set value(text) { draft = text; } };
+    document.querySelector = () => shown === null && draft === null ? null : {
+        classList: { contains: () => draft !== null }, querySelector: part => part.endsWith('textarea') ? textarea : { textContent: shown ?? '' },
+    };
+    globalThis.autoGrowTextarea = () => {};
+    globalThis.updateInlineNote = (id, note) => { shown = note.trim() ? note : null; };
     globalThis.applyHighlightsToDOM = highlights => marks.push(...highlights.map(h => [h.id, h.note, h.tags]));
     globalThis.updateHighlightMarkMetadata = ({ id, note }) => { metadata[id] = note; };
     globalThis.renderBulkTagSuggestions = () => suggest.push(loadedHighlights.length);
@@ -899,6 +906,31 @@ def test_a_note_saved_while_highlights_load_is_kept(answers, seen):
     # Editing it again starts from this note, and closing the editor saves that.
     steps = f"{MAKING_HIGHLIGHTS}; const seen = []; loadHighlights(); create(); await created(0); {answers}"
     assert open_chapter(steps, "[seen, note(), metadata.made, marks]") == [seen, "n", "n", [["made"]]]
+
+
+@pytest.mark.parametrize("saved, page, listed, expected", [
+    # Added, changed, removed elsewhere. `page` and `expected` are the shown note and the open editor's text.
+    ("", [None, None], "new", ["new", None]),
+    ("old", ["old", None], "new", ["new", None]),
+    ("old", ["old", None], "", [None, None]),
+    ("old", ["old", None], "old", ["old", None]),
+    # The same in an open editor that has nothing unsaved, as closing it saves its text.
+    ("", [None, ""], "new", [None, "new"]),
+    ("old", ["old", "old"], "new", ["old", "new"]),
+    ("old", ["old", "old"], "", ["old", ""]),
+    # Drafts stay, and closed notes whose save, or removal, is still to be confirmed.
+    ("old", ["old", "old, draft"], "new", ["old", "old, draft"]),
+    ("", [None, "draft"], "new", [None, "draft"]),
+    ("old", ["mine", None], "new", ["mine", None]),
+    ("old", ["mine", None], "old", ["mine", None]),
+    ("", ["mine", None], "", ["mine", None]),
+    ("old", [None, None], "new", [None, None]),
+])
+def test_notes_edited_elsewhere_while_highlights_load_are_shown(saved, page, listed, expected):
+    steps = f"""{MAKING_HIGHLIGHTS}; loadHighlights(); create(); await created(0);
+        saveInlineNoteToServer('made', {json.dumps(saved)}); await noted(1, {json.dumps(saved)}); [shown, draft] = {json.dumps(page)};
+        await load(); await asked(2, {{ ...made, note: {json.dumps(listed)} }})"""
+    assert open_chapter(steps, "[[shown, draft], note(), sent.length]") == [expected, listed, 3]
 
 
 def test_a_late_confirmation_of_a_highlight_does_not_undo_its_note():

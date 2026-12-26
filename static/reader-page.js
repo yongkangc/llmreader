@@ -1032,6 +1032,7 @@ async function loadHighlights() {
         // Those made on this page are marked already, but may have been edited since
         const newHighlights = savedHighlights.filter(highlight => !findHighlightById(highlight.id));
         const editedHighlights = savedHighlights.filter(highlight => findHighlightById(highlight.id));
+        editedHighlights.forEach(showEditedNote);
         loadedHighlights = [
             ...newHighlights,
             ...loadedHighlights.map(known => editedHighlights.find(({ id }) => id === known.id) || known)
@@ -1043,6 +1044,23 @@ async function loadHighlights() {
         renderBulkTagSuggestions();
     } catch (error) {
         console.error('Failed to load highlights:', error);
+    }
+}
+
+// Show the note of a known highlight if it was edited elsewhere. Text here that differs from
+// the last confirmed note is the reader's own, still to be saved, and stays.
+function showEditedNote({ id, note }) {
+    const knownNote = findHighlightById(id).note;
+    const noteEl = document.querySelector(`.inline-note[data-for-highlight="${id}"]`);
+    const textarea = noteEl?.classList.contains('editing') ? noteEl.querySelector('.inline-note-textarea') : null;
+    const shownNote = textarea ? textarea.value : noteEl?.querySelector('.inline-note-text').textContent ?? '';
+    if (note === knownNote || shownNote.trim() !== knownNote.trim()) return;
+
+    if (textarea) {
+        textarea.value = note; // closing the editor saves this
+        autoGrowTextarea(textarea);
+    } else {
+        updateInlineNote(id, note);
     }
 }
 
