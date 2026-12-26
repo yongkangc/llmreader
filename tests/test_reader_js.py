@@ -293,6 +293,20 @@ def test_reload_and_reused_pages_restore_the_servers_position(setup):
     assert open_chapter(steps, "[main.scrollTop, sent]") == [700, [["read"], ["beacon", 0.7]]]
 
 
+@pytest.mark.parametrize("answer", ["respond(0, false)", "disconnect(0)", "respond(0, true, false, READER.savedProgress)"])
+def test_scrolling_while_the_position_is_requested_wins(answer):
+    steps = f"""navigationType = 'reload'; restoreScrollPosition(null); await load(); scrollBy(600); await settled();
+        saveProgress(true); await {answer}; saveProgress(true)"""
+    assert open_chapter(steps, "[main.scrollTop, sent]") == [600, [["read"], ["beacon", 0.6]]]
+
+
+@pytest.mark.parametrize("failure", ["respond(0, false)", "disconnect(0)"])
+def test_failed_position_request_keeps_where_the_reader_scrolled_before_load(failure):
+    steps = f"""navigationType = 'reload'; restoreScrollPosition(null); scrollBy(600); await load();
+        await {failure}; saveProgress(true)"""
+    assert open_chapter(steps, "[main.scrollTop, sent]") == [600, [["read"], ["beacon", 0.6]]]
+
+
 @pytest.mark.parametrize("failure", ["respond(0, false)", "disconnect(0)"])
 def test_failed_position_request_falls_back_to_the_rendered_one(failure):
     steps = f"navigationType = 'reload'; restoreScrollPosition(null); await load(); await {failure}"
@@ -812,6 +826,23 @@ def test_scrolling_after_giving_up_on_a_link_still_stops_its_late_jump():
         window.location.hash = '#highlight-x'; restoreScrollPosition(linkJump); await load();
         await settled(); scrollBy(300)"""
     assert open_chapter(steps, "latestJump?.kind") == "scroll"
+
+
+# Pulling past the top on iOS stretches the page there, then it comes back.
+@pytest.mark.parametrize("opening", [
+    "window.location.hash = '#highlight-x'; restoreScrollPosition(linkJump); await load()",
+    "navigationType = 'reload'; restoreScrollPosition(null); await load()",
+    "navigationType = 'reload'; restoreScrollPosition(null); await load(); openInlineEditor(note, 'h')",
+])
+def test_elastic_overscroll_is_not_scrolling_away(opening):
+    steps = f"{NOTE}; {opening}; scrollBy(-60); scrollBy(30); scrollBy(30)"
+    assert open_chapter(steps, "latestJump") is None
+    assert open_chapter(f"{steps}; scrollBy(300)", "latestJump?.kind") == "scroll"
+
+
+def test_scroll_positions_ignore_elastic_overscroll():
+    steps = "const at = top => { main.scrollTop = top; return [getScrollLayout().top, canScrollTo(0), canScrollTo(2000)]; }"
+    assert open_chapter(steps, "[at(-60), at(1060)]") == [[0, False, True], [1000, True, False]]
 
 
 def test_a_link_with_an_anchor_ignores_the_browsers_own_scrolling():

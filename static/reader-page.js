@@ -21,9 +21,8 @@ function startReaderJump(kind, started) {
 // Whether scrolling to `top` would move the page at all. If not, a jump there leaves the
 // saved position to be restored as usual.
 function canScrollTo(top) {
-    const main = document.getElementById('main');
-    const target = Math.min(main.scrollHeight - main.clientHeight, Math.max(0, top));
-    return Math.abs(target - main.scrollTop) > 2;
+    const layout = getScrollLayout();
+    return Math.abs(Math.min(layout.range, Math.max(0, top)) - layout.top) > 2;
 }
 
 // Highlight state
@@ -1987,7 +1986,8 @@ async function loadSavedProgress() {
     } catch (err) {
         console.error('Failed to load reading progress:', err);
     }
-    return READER.savedProgress;
+    // The page's own copy may be older than where the reader has scrolled to by now
+    return getScrollLayout().top > 2 ? null : READER.savedProgress;
 }
 
 // Resolves when the smooth scroll of a jump has landed, or there was nothing to scroll.
@@ -2016,9 +2016,11 @@ function findLinkJump({ search, highlight, anchor }) {
     return window.location.hash ? anchor : null;
 }
 
+// Without elastic overscroll, which goes past either end and comes back by itself.
 function getScrollLayout() {
     const main = document.getElementById('main');
-    return { top: main.scrollTop, range: main.scrollHeight - main.clientHeight };
+    const range = main.scrollHeight - main.clientHeight;
+    return { top: Math.max(0, Math.min(range, main.scrollTop)), range };
 }
 
 // A key pressed in the note may scroll the page to its caret, at the latest by the next frame.
@@ -2041,9 +2043,9 @@ document.getElementById('main').addEventListener('scroll', yieldToScrollingWhile
 // editing a note, yieldToScrollingWhileEditing decides instead.
 function yieldToScrolling(pending) {
     const mainContainer = document.getElementById('main');
-    const top = mainContainer.scrollTop;
+    const { top } = getScrollLayout();
     const onScroll = () => {
-        const moved = Math.abs(mainContainer.scrollTop - top) > 2;
+        const moved = Math.abs(getScrollLayout().top - top) > 2;
         if (moved && !latestJump && !activeInlineEditor) startReaderJump('scroll');
     };
     mainContainer.addEventListener('scroll', onScroll, { passive: true });
@@ -2070,16 +2072,17 @@ async function editorClosed() {
 }
 
 async function restoreSavedPosition() {
-    let progress = READER.savedProgress;
+    let saved = READER.savedProgress;
     if (!canRestoreBeforeLoad()) {
         await pageLoaded;
-        progress = await Promise.race([loadSavedProgress(), openingSuperseded]);
+        saved = loadSavedProgress();
     }
+    yieldToScrolling(Promise.all([saved, highlightsReady]));
+    const progress = await Promise.race([saved, openingSuperseded]);
     if (latestJump || !isSavedHere(progress)) return;
 
     // Notes make the chapter longer, so its percentages mean nothing without them. And
     // don't scroll away from one being edited. Nothing is saved in the meantime.
-    yieldToScrolling(highlightsReady);
     await Promise.race([highlightsReady, openingSuperseded]);
     await editorClosed();
     if (!latestJump) scrollToPercent(progress.scroll_percent);
