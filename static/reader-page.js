@@ -2001,23 +2001,23 @@ function cameFromOutsideBook() {
 // Usually highlights and the position are requested after load: coming from this book (or
 // a reload of it, or going back) the page can be rendered before the outgoing one's last
 // saves arrive, or be a reused old copy. Opening a book from elsewhere the page is
-// current (but see getKnownProgress), and without media that is still to change the
-// chapter's height all of it can be shown right away.
+// current unless it was left only just now, and without media that is still to change
+// the chapter's height all of it can be shown right away.
 function canShowBeforeLoad() {
     const navigation = performance.getEntriesByType('navigation')[0];
-    return navigation?.type === 'navigate' && !document.wasDiscarded && cameFromOutsideBook() &&
+    return navigation?.type === 'navigate' && !document.wasDiscarded && cameFromOutsideBook() && !wasJustLeft() &&
         !document.getElementById('chapterContent').querySelector('img, image, picture, video, iframe, object, embed');
 }
 
-// The position the page came with, or the one this browser just sent: a book reopened
-// quickly can be rendered before that arrives.
-function getKnownProgress() {
+// Whether this browser left the book so recently that its last saves (position, notes) may
+// not have arrived when this page was rendered.
+function wasJustLeft() {
     try {
-        const sent = JSON.parse(localStorage.getItem('readerSentProgress'));
-        const age = Date.now() - sent?.sentAt;
-        if (sent?.book === bookId && age >= 0 && age < 30000) return sent;
-    } catch (e) { /* storage is off */ }
-    return READER.savedProgress;
+        const age = Date.now() - Number(localStorage.getItem(`readerLeft:${bookId}`));
+        return age >= 0 && age < 10000;
+    } catch (e) {
+        return false; // storage is off
+    }
 }
 
 async function loadSavedProgress() {
@@ -2044,8 +2044,7 @@ function linksToSpot() {
 async function restoreScrollPosition() {
     if (canShowBeforeLoad()) {
         await highlightsReady; // notes make the chapter longer
-        const progress = getKnownProgress();
-        if (!linksToSpot() && isSavedHere(progress)) scrollToPercent(progress.scroll_percent);
+        if (!linksToSpot() && isSavedHere(READER.savedProgress)) scrollToPercent(READER.savedProgress.scroll_percent);
     } else {
         await pageLoaded;
         const progress = linksToSpot() ? null : await loadSavedProgress();
@@ -2104,10 +2103,6 @@ function saveProgress(finalSave = false) {
     // An ordinary request still in flight may be cancelled with the page, so a final
     // save doesn't count on it.
     if (body === inFlightSave?.body && (!finalSave || inFlightSave.keepalive)) return;
-    try {
-        const sent = { book: bookId, sentAt: Date.now(), chapter_index: chapterIndex, scroll_percent: scrollPercent };
-        localStorage.setItem('readerSentProgress', JSON.stringify(sent));
-    } catch (e) { /* storage is off */ }
     if (finalSave && navigator.sendBeacon) {
         const sent = navigator.sendBeacon(url, new Blob([body], { type: 'application/json' }));
         if (sent) {
@@ -2150,9 +2145,13 @@ document.getElementById('main').addEventListener('scroll', () => {
 }, { passive: true });
 
 // Persist during lifecycle transitions where beforeunload is unreliable.
-window.addEventListener('pagehide', () => saveProgress(true));
+function leavePage() {
+    try { localStorage.setItem(`readerLeft:${bookId}`, Date.now()); } catch (e) { /* storage is off */ }
+    saveProgress(true);
+}
+window.addEventListener('pagehide', leavePage);
 document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') saveProgress(true);
+    if (document.visibilityState === 'hidden') leavePage();
 });
 updateReadingProgress();
 

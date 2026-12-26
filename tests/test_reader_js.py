@@ -10,7 +10,7 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[1] / "static" / "reader-page.js"
 FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "findActiveSection",
              "progressPayload", "saveProgress", "saveOpenedChapter", "getRangeOffsets", "createRangeFromOffsets", "getTextNodesInRange", "applyFontSettings", "saveReopenedPage", "scrollToPercent",
-             "canShowBeforeLoad", "getKnownProgress", "getScrollPercentWithNotes", "loadSavedProgress", "isSavedHere",
+             "canShowBeforeLoad", "wasJustLeft", "leavePage", "getScrollPercentWithNotes", "loadSavedProgress", "isSavedHere",
              "overallPercentFor", "linksToSpot", "restoreScrollPosition",
              "trackScrollRatio", "keepPositionOnResize", "cameFromOutsideBook",
              "setupTocScrollSpy", "collectSearchRuns", "highlightInChapter",
@@ -85,7 +85,7 @@ let scrollRestored = true, lastSavedProgress = null, inFlightSave = null;
 let position = 0.1, beaconAccepts = true;
 const UNCACHED = { cache: 'no-store' }, stored = {};
 Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
-    getItem: key => stored[key] ?? null, setItem(key, value) { stored[key] = value; },
+    getItem: key => stored[key] ?? null, setItem(key, value) { stored[key] = String(value); },
 } });
 let sectionOffsetsStale = true, activeInlineEditor = null, notesPending = false, highlightsReady = Promise.resolve();
 const sectionWeights = null;
@@ -312,37 +312,36 @@ def test_reload_and_reused_pages_restore_the_servers_position(setup):
     assert open_chapter(steps, "[main.scrollTop, sent]") == [700, [["read"], ["beacon", 0.7]]]
 
 
-# The outgoing page (`leave`) sent 70%, but this one may be rendered before that arrives.
-@pytest.mark.parametrize("leave", ["saveProgress(true)", "saveProgress()", "beaconAccepts = false; saveProgress(true)"])
-def test_reopening_a_book_before_its_last_save_arrives_resumes_from_it(leave):
-    steps = f"""scrollRestored = true; main.scrollTop = 700; {leave}; scrollRestored = false; main.scrollTop = 0; sent.length = 0;
-        lastSavedProgress = inFlightSave = null; restoreScrollPosition(); await settled(); const direct = main.scrollTop;
-        await load(); saveProgress(true)"""
-    assert open_chapter(steps, "[direct, sent.map(s => s[1])]") == [700, [0.7]]
+def test_reopening_a_book_just_left_asks_the_server_for_its_position():
+    # The outgoing page sent 70%, but this one may be rendered before that arrives, with 20%.
+    steps = """scrollRestored = true; main.scrollTop = 700; leavePage(); scrollRestored = false; main.scrollTop = 0;
+        restoreScrollPosition(); await settled(); saveProgress(true)"""
+    assert open_chapter(steps, "[main.scrollTop, sent, Object.keys(stored)]") == [0, [["beacon", 0.7]], ["readerLeft:b"]]
+    # Whatever it has counts, e.g. another device's newer one.
+    steps += """; await load(); await respond(0, true, false, { chapter_index: 0, scroll_percent: 0.9 }); await wait(120)"""
+    assert open_chapter(steps, "[main.scrollTop, sent]") == [900, [["beacon", 0.7], ["read"]]]
 
 
-@pytest.mark.parametrize("sent, expected", [
-    ("{ book: 'b', chapter_index: 0, scroll_percent: 0.7, sentAt: Date.now() - 20000 }", 0.7),
-    # Long since arrived, so another device may have saved a newer one.
-    ("{ book: 'b', chapter_index: 0, scroll_percent: 0.7, sentAt: Date.now() - 40000 }", 0.2),
-    ("{ book: 'b', chapter_index: 0, scroll_percent: 0.7, sentAt: Date.now() + 40000 }", 0.2),  # the clock was changed
-    ("{ book: 'other', chapter_index: 0, scroll_percent: 0.7, sentAt: Date.now() }", 0.2),
-    ("null", 0.2),
+def test_reopening_a_book_just_left_asks_the_server_for_its_highlights():
+    # A note edited just before leaving may not have arrived either, even if no position is sent.
+    steps = f"{HIGHLIGHTS}; scrollRestored = false; leavePage(); loadHighlights(); await settled(); const early = [...marks]; await load()"
+    assert open_chapter(f"{steps}; await listed({{ id: 'a', note: 'edited' }})", "[early, marks, sent]") \
+        == [[], [["a", "edited", []]], [["read"]]]
+
+
+@pytest.mark.parametrize("left, expected", [
+    ("Date.now() - 5000", True), ("Date.now() - 15000", False),
+    ("Date.now() + 60000", False),  # the clock was changed
+    ("'damaged'", False), ("undefined", False),
 ])
-def test_only_a_position_just_sent_for_this_book_replaces_the_embedded_one(sent, expected):
-    steps = f"stored.readerSentProgress = JSON.stringify({sent})"
-    assert open_chapter(steps, "getKnownProgress().scroll_percent") == expected
-
-
-@pytest.mark.parametrize("sent", ["damaged", None])
-def test_without_a_usable_sent_position_the_embedded_one_is_used(sent):
-    steps = "" if sent is None else f"stored.readerSentProgress = '{sent}'"
-    assert open_chapter(steps, "getKnownProgress().scroll_percent") == 0.2
+def test_only_books_just_left_are_not_opened_directly(left, expected):
+    steps = f"stored['readerLeft:b'] = {left}; stored['readerLeft:other'] = Date.now()"
+    assert open_chapter(steps, "[wasJustLeft(), canShowBeforeLoad()]") == [expected, not expected]
 
 
 def test_saving_and_opening_work_without_storage():
     steps = """Object.defineProperty(globalThis, 'localStorage', { get() { throw new Error('denied'); } });
-        restoreScrollPosition(); await settled(); const direct = main.scrollTop; await load(); scrollBy(100); saveProgress(true)"""
+        restoreScrollPosition(); await settled(); const direct = main.scrollTop; await load(); scrollBy(100); leavePage()"""
     assert open_chapter(steps, "[direct, sent]") == [200, [["beacon", 0.3]]]
 
 
