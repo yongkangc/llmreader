@@ -75,26 +75,24 @@ function scrollToAnchor() {
     if (!targetElement) return;
 
     // Scroll within the #main container, not the window
+    const mainContainer = document.getElementById('main');
+    const containerRect = mainContainer.getBoundingClientRect();
+    const targetRect = targetElement.getBoundingClientRect();
+
+    // Calculate the scroll position: current scroll + target position relative to container
+    const scrollTo = mainContainer.scrollTop + (targetRect.top - containerRect.top) - 20; // 20px offset from top, like scroll-padding-top
+
+    // Go there at once: the browser already has, unless this is the same section again
+    mainContainer.scrollTo({ top: scrollTo, behavior: 'instant' });
+
+    // Add a temporary highlight to show where we scrolled
+    targetElement.style.backgroundColor = 'rgba(52, 152, 219, 0.2)';
     setTimeout(() => {
-        const mainContainer = document.getElementById('main');
-        const containerRect = mainContainer.getBoundingClientRect();
-        const targetRect = targetElement.getBoundingClientRect();
-
-        // Calculate the scroll position: current scroll + target position relative to container
-        const scrollTo = mainContainer.scrollTop + (targetRect.top - containerRect.top) - 20; // 20px offset from top
-
-        // Smooth scroll within the container
-        mainContainer.scrollTo({ top: scrollTo, behavior: 'smooth' });
-
-        // Add a temporary highlight to show where we scrolled
-        targetElement.style.backgroundColor = 'rgba(52, 152, 219, 0.2)';
-        setTimeout(() => {
-            targetElement.style.backgroundColor = '';
-        }, 2000);
-    }, 100);
+        targetElement.style.backgroundColor = '';
+    }, 2000);
 }
 
-function scrollSidebarToActive() {
+function scrollSidebarToActive(behavior = 'smooth') {
     // Find the currently active TOC link
     const activeLink = document.querySelector('.toc-link.active');
     if (!activeLink) {
@@ -115,11 +113,7 @@ function scrollSidebarToActive() {
     const scrollTo = sidebar.scrollTop + (linkRect.top - sidebarRect.top) - (sidebarRect.height / 3);
 
 
-    // Smooth scroll the sidebar
-    sidebar.scrollTo({
-        top: Math.max(0, scrollTo),
-        behavior: 'smooth'
-    });
+    sidebar.scrollTo({ top: Math.max(0, scrollTo), behavior });
 }
 
 function tocLinkHref(link) {
@@ -147,7 +141,7 @@ function activateTOCLink(activeLink, { revealInSidebar = true } = {}) {
     }
 }
 
-function updateActiveTOCItem() {
+function updateActiveTOCItem({ revealInSidebar = true } = {}) {
     const currentChapterFile = READER.chapterHref;
     const currentHash = decodeEscapes(window.location.hash.substring(1));
     const targetHref = currentHash ? `${currentChapterFile}#${currentHash}` : currentChapterFile;
@@ -160,7 +154,7 @@ function updateActiveTOCItem() {
         else if (!firstChapterLink && href.split('#')[0] === currentChapterFile) firstChapterLink = link;
     });
 
-    activateTOCLink(exactLink || firstChapterLink);
+    activateTOCLink(exactLink || firstChapterLink, { revealInSidebar });
 }
 
 // Last section starting at or above `position`; sections are sorted by top.
@@ -288,8 +282,9 @@ function setupTocScrollSpy() {
 }
 setupTocScrollSpy();
 
-// Mark the current TOC entry right away.
-updateActiveTOCItem();
+// Mark and show the current TOC entry right away, before the page is first painted.
+updateActiveTOCItem({ revealInSidebar: false });
+scrollSidebarToActive('instant');
 
 // Call scrollToAnchor when the page loads. Without an anchor the scroll-spy may
 // already be tracking the restored position, so leave the TOC to it.
@@ -676,6 +671,8 @@ sidebarBreakpoint.addEventListener('change', initSidebar);
     const toolbar = document.querySelector('.top-actions');
     if (!main || !toolbar) return;
     let lastTop = main.scrollTop;
+    // Opened mid-chapter (see reader.html): don't cover the text
+    toolbar.classList.toggle('toolbar-hidden', !!window.placedAt && lastTop > 160);
     main.addEventListener('scroll', () => {
         const top = main.scrollTop;
         const delta = top - lastTop;
@@ -732,6 +729,33 @@ document.addEventListener('keydown', function(e) {
     }
 });
 
+// Where the last key press is scrolling to, while it may still be on its way
+let keyScrollTarget = null;
+let keyScrollTimer = null;
+const KEY_SCROLL_DURATION = 700; // ms, longer than browsers take
+const KEY_SCROLL_STEPS_AHEAD = 3;
+function forgetKeyScroll() {
+    clearTimeout(keyScrollTimer);
+    keyScrollTarget = null;
+}
+['wheel', 'touchstart', 'pointerdown'].forEach(type =>
+    document.addEventListener(type, forgetKeyScroll, { passive: true }));
+
+// Scroll by keyboard. Quick presses add up instead of each starting over from wherever the
+// smooth scroll of the last one has got to. A key held down (isRepeat) stays one step ahead, to
+// stop soon after it is released.
+function scrollByKey(distance, behavior, isRepeat = false) {
+    const main = document.getElementById('main');
+    const limit = (isRepeat ? 1 : KEY_SCROLL_STEPS_AHEAD) * Math.abs(distance);
+    const target = (keyScrollTarget ?? main.scrollTop) + distance;
+    const ahead = Math.min(main.scrollTop + limit, Math.max(main.scrollTop - limit, target));
+    const top = Math.min(main.scrollHeight - main.clientHeight, Math.max(0, ahead));
+    forgetKeyScroll();
+    keyScrollTarget = top;
+    keyScrollTimer = setTimeout(forgetKeyScroll, KEY_SCROLL_DURATION);
+    main.scrollTo({ top, behavior });
+}
+
 // Keyboard navigation: Arrow keys for chapter navigation and scrolling
 document.addEventListener('keydown', function(e) {
     // Ignore interactive/editable targets and modified shortcuts.
@@ -762,37 +786,33 @@ document.addEventListener('keydown', function(e) {
             break;
         case 'ArrowUp':
             e.preventDefault();
-            mainContainer.scrollBy({
-                top: -scrollAmount,
-                behavior: scrollBehavior
-            });
+            scrollByKey(-scrollAmount, scrollBehavior, e.repeat);
             break;
         case 'ArrowDown':
             e.preventDefault();
-            mainContainer.scrollBy({
-                top: scrollAmount,
-                behavior: scrollBehavior
-            });
+            scrollByKey(scrollAmount, scrollBehavior, e.repeat);
             break;
         case ' ':
             if (typeof TtsPlayer !== 'undefined' && TtsPlayer.state && TtsPlayer.state.isActive) return;
             e.preventDefault();
-            mainContainer.scrollBy({ top: e.shiftKey ? -scrollAmount : scrollAmount, behavior: scrollBehavior });
+            scrollByKey(e.shiftKey ? -scrollAmount : scrollAmount, scrollBehavior, e.repeat);
             break;
         case 'PageUp':
             e.preventDefault();
-            mainContainer.scrollBy({ top: -scrollAmount, behavior: scrollBehavior });
+            scrollByKey(-scrollAmount, scrollBehavior, e.repeat);
             break;
         case 'PageDown':
             e.preventDefault();
-            mainContainer.scrollBy({ top: scrollAmount, behavior: scrollBehavior });
+            scrollByKey(scrollAmount, scrollBehavior, e.repeat);
             break;
         case 'Home':
             e.preventDefault();
+            forgetKeyScroll();
             mainContainer.scrollTo({ top: 0, behavior: scrollBehavior });
             break;
         case 'End':
             e.preventDefault();
+            forgetKeyScroll();
             mainContainer.scrollTo({ top: mainContainer.scrollHeight, behavior: scrollBehavior });
             break;
     }
@@ -2097,22 +2117,35 @@ function waitUntilScrollable() {
     });
 }
 
+// The page may already have opened at the saved place (placedAt, see reader.html), as known
+// when it was rendered. From then on the reader can move away from it.
+const placedAt = window.placedAt ?? null;
+let readerMoved = false;
+['wheel', 'touchmove', 'pointerdown', 'keydown'].forEach(type =>
+    document.addEventListener(type, () => { readerMoved = true; }, { passive: true }));
+
 async function restoreScrollPosition() {
     await pageLoaded;
     const hiddenBefore = timesHidden;
     const progress = linksToSpot() ? null : await loadSavedProgress();
+    let hasMovedOn = false;
     if (isSavedHere(progress)) {
         // Notes make the chapter longer. They usually arrive about now, but may be late.
         await Promise.race([highlightsReady, new Promise(resolve => setTimeout(resolve, 100))]);
         // Without them the chapter may even fit the window, which would be saved as 0%
         const hasScrolled = notesPending && chapterFitsWindow() && await waitUntilScrollable();
-        if (!hasScrolled && !linksToSpot()) {
+        // Don't take the reader back to where they have already been
+        hasMovedOn = readerMoved && placedAt?.percent === progress.scroll_percent && placedAt.isExact;
+        if (!hasScrolled && !hasMovedOn && !linksToSpot()) {
             scrollToPercent(progress.scroll_percent);
             // Another tab may have saved since, so don't send this back unless the reader moves
             if (timesHidden !== hiddenBefore || document.visibilityState === 'hidden') lastSavedProgress = progressPayload();
         }
+    } else if (progress && placedAt !== null && !readerMoved && !linksToSpot()) {
+        scrollToPercent(0); // the saved place has since moved to another chapter
     }
     scrollRestored = true;
+    if (hasMovedOn) saveProgress(); // nothing could be saved until now
 }
 
 function progressPayload() {
@@ -2216,6 +2249,54 @@ function saveReopenedPage(event) {
     saveProgress();
 }
 window.addEventListener('pageshow', saveReopenedPage);
+
+// Chapters fade into each other (see reader-page.css). Chrome reports an error when a fade is
+// started towards a page without one, like the library.
+window.addEventListener('pageswap', event => {
+    const url = event.activation?.entry?.url;
+    if (!event.viewTransition || !url || new URL(url).pathname.startsWith(`${READER.root}/read/`)) return;
+    event.viewTransition.ready.catch(() => {});
+    event.viewTransition.skipTransition();
+});
+
+// ===== LOADING AHEAD =====
+
+// Have the chapters around this one ready. The service worker skips those it still has.
+function prefetchNeighbours() {
+    for (const index of [READER.nextIdx, READER.prevIdx]) {
+        if (index !== null) prefetchChapter(`${READER.root}/read/${bookId}/${index}`, 'turn');
+    }
+}
+whenIdle(prefetchNeighbours);
+// It keeps them for a limited time, which reading a chapter or a break can exceed.
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') prefetchNeighbours();
+});
+let nearedEnd = false;
+document.getElementById('main').addEventListener('scroll', () => {
+    if (nearedEnd || getScrollPercent() < 0.8) return;
+    nearedEnd = true;
+    prefetchNeighbours();
+}, { passive: true });
+
+prefetchOnIntent(element => {
+    const link = element.closest('.toc-link[data-href]');
+    const index = link && spineMap[tocLinkHref(link).split('#')[0]];
+    return index === undefined || index === null || index === chapterIndex ? null : `${READER.root}/read/${bookId}/${index}`;
+}, 'turn');
+
+// Browsers load lazy images in a scrolling element only once they are in view, so they would
+// pop in while reading. Load them a few screens ahead instead.
+pageLoaded.then(() => {
+    const observer = new IntersectionObserver(entries => {
+        for (const { isIntersecting, target } of entries) {
+            if (!isIntersecting) continue;
+            target.loading = 'eager';
+            observer.unobserve(target);
+        }
+    }, { root: document.getElementById('main'), rootMargin: '300% 0px' });
+    document.querySelectorAll('#chapterContent img[loading="lazy"]').forEach(img => observer.observe(img));
+});
 
 // ===== CHAPTER SEARCH (CSS Highlight API + cross-chapter) =====
 const useHighlightAPI = typeof CSS !== 'undefined' && CSS.highlights;

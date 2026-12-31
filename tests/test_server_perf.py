@@ -231,6 +231,45 @@ def test_sized_images_are_lazy_loaded_unsized_are_not():
     assert '<img src="b">' in out
 
 
+@pytest.mark.parametrize("stored", ["[]", "null", "{"])
+def test_a_damaged_progress_file_does_not_stop_chapters(library, stored):
+    client, tmp = library
+    make_book(tmp / "p_data", ["one"])
+    (tmp / "progress.json").write_text(stored)
+    assert client.get("/read/p_data/0").status_code == 200
+
+
+def test_versioned_static_files_are_cached_for_good_others_are_not(library):
+    client, _ = library
+    current = client.get(f"/static/sw.js?v={server.templates.env.globals['asset_version']}")
+    assert "immutable" in current.headers["Cache-Control"]
+    for url in ("/static/sw.js", "/static/sw.js?v=old", "/sw.js"):
+        assert "immutable" not in client.get(url).headers.get("Cache-Control", "")
+    missing = client.get(f"/static/none.js?v={server.templates.env.globals['asset_version']}")
+    assert missing.status_code == 404 and "Cache-Control" not in missing.headers
+
+
+@pytest.mark.parametrize("saved, chapter, headers, placed", [
+    ({"chapter_index": 1, "scroll_percent": 0.4}, 1, {}, 0.4),
+    ({"chapter_index": 1, "scroll_percent": 0.4}, 1, {"X-Reader-Prefetch": "open"}, 0.4),
+    ({"chapter_index": 1, "scroll_percent": 0.4}, 1, {"X-Reader-Prefetch": "turn"}, None),
+    ({"chapter_index": 1, "scroll_percent": 0.4}, 0, {}, None),
+    ({"chapter_index": 1, "scroll_percent": 0.005}, 1, {}, None),
+    ({"chapter_index": 1, "scroll_percent": "0.4"}, 1, {}, None),
+    ({"chapter_index": 1, "scroll_percent": float("nan")}, 1, {}, None),
+    ({"chapter_index": 1, "scroll_percent": True}, 1, {}, None),
+    ({"chapter_index": 1}, 1, {}, None),
+    ("damaged", 1, {}, None),
+])
+def test_chapter_opens_at_the_saved_place(library, saved, chapter, headers, placed):
+    client, tmp = library
+    make_book(tmp / "p_data", ["one", "two"])
+    server.save_progress({"p_data": saved})
+    page = client.get(f"/read/p_data/{chapter}", headers=headers).text
+    assert f"saved = {json.dumps(placed)};" in page
+    assert ('class="placing"' in page) is (placed is not None)
+
+
 def test_out_of_range_chapter_redirects_to_last(library):
     client, tmp = library
     make_book(tmp / "r_data", ["one", "two"])

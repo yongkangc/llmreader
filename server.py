@@ -15,10 +15,11 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from functools import lru_cache
+from html import unescape
 from typing import Optional, Dict, List, Any
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from fastapi import FastAPI, Request, HTTPException, UploadFile, File, Form
 from fastapi.responses import HTMLResponse, FileResponse, Response, RedirectResponse
@@ -29,6 +30,7 @@ from starlette._utils import get_route_path
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 
 import covers
+from image_size import read_image_size
 from reader3 import (
     Book,
     BookMetadata,
@@ -299,8 +301,9 @@ def is_public_path(route_path: str) -> bool:
 
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
-    """Protect all routes except login, static assets, and book images."""
-    if not is_public_path(get_route_path(request.scope)):
+    """Protect all routes except login, static assets, and book images; set caching and privacy headers."""
+    route_path = get_route_path(request.scope)  # before mounts change the scope
+    if not is_public_path(route_path):
         if not verify_cookie(request.cookies.get(COOKIE_NAME)):
             next_url = request.url.path
             if request.url.query:
@@ -311,6 +314,10 @@ async def auth_middleware(request: Request, call_next):
             )
 
     response = await call_next(request)
+    if (route_path.startswith("/static/") and response.status_code == 200
+            and request.query_params.get("v") == templates.env.globals["asset_version"]):
+        # The version changes with the files, so there is never a reason to ask again.
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
     # The URL itself is a secret: never leak it to other sites or search engines.
     response.headers.setdefault("Referrer-Policy", "same-origin")
     response.headers.setdefault("X-Robots-Tag", "noindex, nofollow")
@@ -906,6 +913,18 @@ async def serve_image(book_id: str, image_name: str):
     return FileResponse(img_path, headers={"Cache-Control": "private, max-age=2592000, immutable"})
 
 
+def saved_percent_in(book_id: str, chapter_index: int) -> Optional[float]:
+    """How far into this chapter the reader's saved place is, or None if it isn't in it."""
+    all_progress = load_progress()
+    progress = all_progress.get(book_id) if isinstance(all_progress, dict) else None
+    if not isinstance(progress, dict) or progress.get("chapter_index") != chapter_index:
+        return None
+    percent = progress.get("scroll_percent")
+    if isinstance(percent, bool) or not isinstance(percent, (int, float)) or not 0.01 < percent <= 1:
+        return None
+    return percent
+
+
 @app.get("/read/{book_id}/{chapter_ref:path}", response_class=HTMLResponse)
 async def read_chapter(request: Request, book_id: str, chapter_ref: str):
     """
@@ -961,17 +980,49 @@ async def read_chapter(request: Request, book_id: str, chapter_ref: str):
     return templates.TemplateResponse(request, "reader.html", {
         "book": book,
         "current_chapter": current_chapter,
-        "chapter_html": lazy_load_sized_images(current_chapter.content),
+        "chapter_html": lazy_load_sized_images(
+            add_image_sizes(current_chapter.content, os.path.join(BOOKS_DIR, os.path.basename(book_id), "images"))),
         "section_title": derived["titles"][chapter_index],
         "section_weights": derived["weights"],
         "chapter_index": chapter_index,
         "book_id": book_id,
         "prev_idx": prev_idx,
         "next_idx": next_idx,
+        # Turning to a chapter opens it at the start, see prefetch.js.
+        "saved_percent": None if request.headers.get("X-Reader-Prefetch") == "turn" else saved_percent_in(book_id, chapter_index),
         "has_notes": any(hl["note"].strip() for hl in chapter_highlights(book_id, chapter_index)),
     })
 
 _IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_SRC_ATTR_RE = re.compile(r"\ssrc=[\"']([^\"']+)[\"']", re.IGNORECASE)
+_IMG_STYLE_RE = re.compile(r"(\sstyle=)([\"'])", re.IGNORECASE)
+# A width or height set by an attribute or inline style, but not e.g. max-width
+_IMG_HAS_SIZE_RE = re.compile(r"(?<![-\w])(?:width|height)\s*[=:]", re.IGNORECASE)
+
+
+def add_image_sizes(html: str, images_dir: str) -> str:
+    """
+    Tell the browser each image's size, so the text around it doesn't move when it loads.
+    Images the book sizes itself only get their proportions.
+    """
+    def add_size(match: "re.Match[str]") -> str:
+        tag = match.group(0)
+        src = _SRC_ATTR_RE.search(tag)
+        if not src:
+            return tag
+        filename = os.path.basename(unquote(unescape(src.group(1))))
+        size = read_image_size(os.path.join(images_dir, filename))
+        if not size:
+            return tag
+        width, height = size
+        if not _IMG_HAS_SIZE_RE.search(tag):
+            return f'{tag[:4]} width="{width}" height="{height}"{tag[4:]}'
+        ratio = f"aspect-ratio:auto {width}/{height}"
+        if _IMG_STYLE_RE.search(tag):
+            return _IMG_STYLE_RE.sub(rf"\g<1>\g<2>{ratio};", tag, count=1)
+        return f'{tag[:4]} style="{ratio}"{tag[4:]}'
+
+    return _IMG_TAG_RE.sub(add_size, html)
 
 
 def lazy_load_sized_images(html: str) -> str:

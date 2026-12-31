@@ -63,6 +63,11 @@
             if (!theme) theme = localStorage.getItem('theme') === 'dark' ? 'dark' : 'light';
             if (theme === 'dark') document.body.classList.add('dark-mode');
             else if (theme === 'warm') document.body.classList.add('warm-mode');
+            // Also before the chapter renders: closing the sidebar later would lay it out twice.
+            var sidebar = localStorage.getItem('readerSidebarDesktop') || localStorage.getItem('sidebar');
+            if (sidebar === 'closed' && window.innerWidth > 768) document.body.classList.add('sidebar-collapsed');
+            // Should the rest of a long chapter be slow to arrive, show what there is (see .placing)
+            setTimeout(function () { var main = document.getElementById('main'); if (main) main.classList.remove('placing'); }, 4000);
         })();
     </script>
     <!-- Sidebar Toggle Button -->
@@ -106,7 +111,7 @@
     </nav>
 
     <!-- MAIN CONTENT -->
-    <main id="main">
+    <main id="main"{% if saved_percent is not none %} class="placing"{% endif %}>
         <div class="content-container">
             <!-- Search -->
             <div class="search-container" id="searchContainer">
@@ -332,6 +337,20 @@
     </main>
 
     <script>
+        // Open at the saved place instead of moving there once everything has loaded.
+        // restoreScrollPosition in reader-page.js checks it against the latest progress.
+        (function () {
+            var main = document.getElementById('main'), saved = {{ saved_percent | tojson }};
+            main.classList.remove('placing');
+            if (saved !== null && !location.hash && !new URLSearchParams(location.search).has('search')) {
+                main.scrollTo({ top: saved * (main.scrollHeight - main.clientHeight), behavior: 'instant' });
+                // An image of unknown size still moves the text, and a chapter that fits the window
+                // needs its notes to scroll: then this isn't the right place yet.
+                var isExact = main.scrollHeight > main.clientHeight
+                    && !main.querySelector('.book-content :is(img:not([width][height], [style*="aspect-ratio"]), video, iframe)');
+                window.placedAt = { percent: saved, isExact: isExact };
+            }
+        })();
         window.READER = {
             root: {{ root_path | tojson }},
             bookId: {{ book_id | tojson }},
@@ -345,6 +364,7 @@
             spineMap: { {% for ch in book.spine %}{{ ch.href | tojson }}: {{ ch.order }}{% if not loop.last %}, {% endif %}{% endfor %} },
         };
     </script>
+    <script src="{{ root_path }}/static/prefetch.js?v={{ asset_version }}"></script>
     <script src="{{ root_path }}/static/reader-page.js?v={{ asset_version }}"></script>
 
     <!-- TTS Scripts -->
