@@ -463,7 +463,7 @@ def test_scroll_spy_follows_anchors_moved_by_search_results():
 
 @pytest.mark.parametrize("attribute", ["class", "style"])
 def test_scroll_spy_follows_anchors_moved_by_classes_and_styles(attribute):
-    # E.g. typography, another paragraph read aloud, or a note opened, or growing while typing in
+    # E.g. typography, or a note opened, or growing while typing in
     # a box of fixed height: nothing is resized.
     steps = f"""{SECTIONS}; const seen = [scrollTo(400), scrollTo(480)]; tops.b += 100; measured = 0;
         for (let i = 0; i < 50; i++) restyled('{attribute}');

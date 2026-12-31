@@ -64,6 +64,7 @@ Organize your books with tags, track reading progress, and pick up where you lef
 Clean, distraction-free reading with powerful navigation.
 
 - **No waiting** — The next and previous chapters load ahead, and a book opens right at your place (needs HTTPS or localhost)
+- **Read aloud** — Listen sentence by sentence, and tap any sentence to read from there
 - **One-click copy** — Copy entire chapter for LLM
 - **Dark mode** — Easy on the eyes
 - **Interactive TOC** — Jump to any section
@@ -157,6 +158,10 @@ Books already in the library are filled in at startup. To use original files you
 | Shortcut | Action |
 |----------|--------|
 | `Cmd+Shift+P` / `Ctrl+Shift+P` | Toggle sidebar |
+| `Space` | Play or pause, while reading aloud |
+| `↑` / `↓` or `[` / `]` | Previous or next sentence, while reading aloud |
+| `Shift+↑` / `Shift+↓` | Previous or next paragraph, while reading aloud |
+| `Esc` | Close the read-aloud player |
 
 ---
 

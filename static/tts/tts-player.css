@@ -1,490 +1,355 @@
-/**
- * TTS Player Styles
- * Uses existing CSS variables for theme consistency
- */
+/* Read-aloud player */
 
-/* ===== TTS Button in Top Actions ===== */
+/* ===== The text being read ===== */
+body {
+    --tts-height: 64px; /* of the player */
+    --tts-sentence: rgba(52, 152, 219, 0.16);
+    --tts-word: rgba(52, 152, 219, 0.42);
+}
+
+body.dark-mode {
+    --tts-sentence: rgba(125, 184, 245, 0.18);
+    --tts-word: rgba(125, 184, 245, 0.45);
+}
+
+::highlight(tts-sentence) { background-color: var(--tts-sentence); }
+::highlight(tts-word) { background-color: var(--tts-word); }
+
+/* Browsers without CSS highlights: the whole paragraph */
+.tts-current { background: var(--tts-sentence); }
+
+body.tts-active #chapterContent :is(p, li, h1, h2, h3, h4, h5, h6, blockquote) { cursor: pointer; }
+
+/* ===== Button in the toolbar ===== */
 #ttsBtn.active {
     background: var(--accent-primary);
-    color: white;
     border-color: var(--accent-primary);
+    color: white;
 }
 
-#ttsBtn.playing {
-    animation: tts-pulse 2s ease-in-out infinite;
-}
+body.dark-mode #ttsBtn.active { color: #10202f; }
 
-@keyframes tts-pulse {
-    0%, 100% {
-        box-shadow: 0 0 0 0 rgba(52, 152, 219, 0.4);
-    }
-    50% {
-        box-shadow: 0 0 0 6px rgba(52, 152, 219, 0);
-    }
-}
-
-body.dark-mode #ttsBtn.playing {
-    animation: tts-pulse-dark 2s ease-in-out infinite;
-}
-
-@keyframes tts-pulse-dark {
-    0%, 100% {
-        box-shadow: 0 0 0 0 rgba(125, 184, 245, 0.4);
-    }
-    50% {
-        box-shadow: 0 0 0 6px rgba(125, 184, 245, 0);
-    }
-}
-
-/* ===== Player Bar ===== */
+/* ===== Player ===== */
 .tts-player {
     position: fixed;
     bottom: 0;
     left: 0;
     right: 0;
-    height: 52px;
-    background: var(--bg-sidebar);
-    border-top: 1px solid var(--border-light);
+    z-index: 38; /* under the reading progress */
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 12px;
-    padding: 0 16px;
-    z-index: 1000;
+    gap: 16px;
+    height: calc(var(--tts-height) + env(safe-area-inset-bottom));
+    padding: 0 max(16px, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(16px, env(safe-area-inset-left));
+    background: var(--bg-sidebar);
+    border-top: 1px solid var(--border-light);
+    color: var(--text-secondary);
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif);
     transform: translateY(100%);
-    transition: transform 0.3s ease-out;
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    visibility: hidden;
+    transition: transform 0.25s ease-out, visibility 0s 0.25s;
 }
 
 .tts-player.visible {
-    transform: translateY(0);
+    transform: none;
+    visibility: visible;
+    transition: transform 0.25s ease-out;
 }
 
-/* Add bottom padding to main when player is visible */
-body.tts-active #main {
-    padding-bottom: 60px;
+.tts-player [hidden] { display: none; }
+
+/* Room to scroll the end of the chapter above the player */
+body.tts-active .content-container { padding-bottom: calc(var(--reader-bottom-padding) + var(--tts-height)); }
+body.tts-active .reading-progress-status { display: none; }
+
+.tts-controls {
+    display: flex;
+    align-items: center;
+    gap: 4px;
 }
 
-/* ===== Player Buttons ===== */
 .tts-btn {
-    background: var(--bg-button);
-    color: var(--text-secondary);
-    border: 1px solid var(--border-medium);
-    border-radius: 6px;
-    padding: 8px 12px;
-    cursor: pointer;
-    font-size: 14px;
-    transition: all 0.2s;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-width: 36px;
-    height: 36px;
-}
-
-.tts-btn:hover {
-    background: var(--bg-button-hover);
-    border-color: var(--border-dark);
-}
-
-.tts-btn:active {
-    transform: scale(0.95);
-}
-
-/* Play/Pause button - larger */
-#ttsPlayPause {
-    min-width: 44px;
+    flex-shrink: 0;
+    width: 44px;
     height: 44px;
-    font-size: 18px;
-    background: var(--accent-primary);
-    color: white;
-    border-color: var(--accent-primary);
-}
-
-#ttsPlayPause:hover {
-    background: var(--accent-primary);
-    filter: brightness(1.1);
-}
-
-/* Close button */
-.tts-close {
-    color: var(--text-muted);
-}
-
-.tts-close:hover {
-    color: var(--text-primary);
-    background: var(--bg-button-hover);
-}
-
-/* ===== Progress Bar ===== */
-.tts-progress-container {
-    flex: 1;
-    max-width: 300px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-}
-
-.tts-progress {
-    flex: 1;
-    height: 4px;
-    background: var(--border-medium);
-    border-radius: 2px;
-    cursor: pointer;
-    position: relative;
-    overflow: visible;
-}
-
-.tts-progress:hover {
-    height: 6px;
-}
-
-.tts-progress-fill {
-    height: 100%;
-    background: var(--accent-primary);
-    border-radius: 2px;
-    position: relative;
-    transition: width 0.1s linear;
-    width: 0%;
-}
-
-.tts-progress-knob {
-    position: absolute;
-    right: -6px;
-    top: 50%;
-    transform: translateY(-50%);
-    width: 12px;
-    height: 12px;
-    background: var(--accent-primary);
+    padding: 0;
+    border: none;
     border-radius: 50%;
-    opacity: 0;
-    transition: opacity 0.2s;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    touch-action: manipulation; /* no zoom when tapping quickly */
+    -webkit-tap-highlight-color: transparent;
 }
 
-.tts-progress:hover .tts-progress-knob {
-    opacity: 1;
+.tts-btn:active { background: var(--border-medium); }
+
+@media (hover: hover) {
+    .tts-btn:hover { background: var(--bg-button-hover); color: var(--text-primary); }
 }
 
-/* ===== Time Display ===== */
-.tts-time {
-    font-size: 12px;
-    color: var(--text-muted);
-    min-width: 85px;
-    text-align: center;
+.tts-player :is(button, input, select):focus-visible {
+    outline: 2px solid var(--accent-primary);
+    outline-offset: 2px;
+}
+
+#ttsPlayPause {
+    margin: 0 4px;
+    background: var(--text-primary);
+    color: var(--bg-main);
+}
+
+#ttsPlayPause .tts-pause-icon,
+#ttsPlayPause.playing .tts-play-icon { display: none; }
+#ttsPlayPause.playing .tts-pause-icon { display: block; }
+
+.tts-speed {
+    width: auto;
+    min-width: 52px;
+    padding: 0 8px;
+    border-radius: 10px;
+    font-family: inherit;
+    font-size: 0.875rem;
+    font-weight: 600;
+    line-height: 1;
     font-variant-numeric: tabular-nums;
 }
 
-/* ===== Speed Button ===== */
-.tts-speed {
-    background: var(--bg-button);
-    color: var(--text-secondary);
-    border: 1px solid var(--border-medium);
-    border-radius: 6px;
-    padding: 6px 10px;
-    cursor: pointer;
-    font-size: 13px;
-    font-weight: 500;
-    transition: all 0.2s;
-    min-width: 50px;
-    text-align: center;
-}
-
-.tts-speed:hover {
-    background: var(--bg-button-hover);
-    border-color: var(--border-dark);
-}
-
-/* ===== Speed Popup ===== */
-.tts-speed-popup {
-    position: fixed;
-    bottom: 60px;
-    background: var(--bg-button);
-    border: 1px solid var(--border-medium);
-    border-radius: 8px;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
-    padding: 4px;
-    display: none;
-    flex-direction: column;
-    z-index: 1001;
-}
-
-.tts-speed-popup.visible {
+/* ===== Place in the chapter ===== */
+.tts-place {
     display: flex;
+    align-items: center;
+    flex: 0 1 420px;
+    gap: 14px;
+    min-width: 0;
 }
 
-.tts-speed-popup button {
+.tts-slider {
+    --done: 0%;
+    flex: 1;
+    width: 100%;
+    min-width: 0;
+    height: 28px;
+    margin: 0;
     background: transparent;
-    color: var(--text-primary);
-    border: none;
-    padding: 8px 16px;
-    text-align: center;
+    accent-color: var(--accent-primary);
     cursor: pointer;
-    font-size: 13px;
-    border-radius: 4px;
-    transition: background 0.2s;
-    min-width: 60px;
 }
 
-.tts-speed-popup button:hover {
-    background: var(--bg-button-hover);
+#ttsSlider {
+    appearance: none;
+    -webkit-appearance: none;
 }
 
-.tts-speed-popup button.active {
-    background: var(--accent-primary);
-    color: white;
-}
-
-/* ===== Pitch Button ===== */
-.tts-pitch {
-    background: var(--bg-button);
-    color: var(--text-secondary);
-    border: 1px solid var(--border-medium);
-    border-radius: 6px;
-    padding: 6px 10px;
-    cursor: pointer;
-    font-size: 13px;
-    font-weight: 500;
-    transition: all 0.2s;
-    min-width: 40px;
-    text-align: center;
-}
-
-.tts-pitch:hover {
-    background: var(--bg-button-hover);
-    border-color: var(--border-dark);
-}
-
-/* ===== Pitch Popup ===== */
-.tts-pitch-popup {
-    position: fixed;
-    bottom: 60px;
-    background: var(--bg-button);
-    border: 1px solid var(--border-medium);
-    border-radius: 8px;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
-    padding: 4px;
-    display: none;
-    flex-direction: column;
-    z-index: 1001;
-}
-
-.tts-pitch-popup.visible {
-    display: flex;
-}
-
-.tts-pitch-popup button {
-    background: transparent;
-    color: var(--text-primary);
-    border: none;
-    padding: 8px 16px;
-    text-align: center;
-    cursor: pointer;
-    font-size: 13px;
-    border-radius: 4px;
-    transition: background 0.2s;
-    min-width: 50px;
-}
-
-.tts-pitch-popup button:hover {
-    background: var(--bg-button-hover);
-}
-
-.tts-pitch-popup button.active {
-    background: var(--accent-primary);
-    color: white;
-}
-
-/* ===== Current Paragraph Highlight ===== */
-.tts-current {
-    background: rgba(52, 152, 219, 0.08);
-    border-left: 3px solid var(--accent-primary);
-    margin-left: -15px;
-    padding-left: 12px;
-    border-radius: 0 4px 4px 0;
-    transition: background 0.2s ease-out, border-color 0.2s ease-out;
-}
-
-body.dark-mode .tts-current {
-    background: rgba(125, 184, 245, 0.06);
-}
-
-/* Ensure TTS highlight doesn't conflict with user highlights */
-.tts-current mark.highlight {
-    /* User highlights inside TTS current paragraph stay visible */
-}
-
-/* ===== Word-level Highlighting (Karaoke) ===== */
-.tts-word {
-    transition: background 0.1s ease-out, color 0.1s ease-out;
+#ttsSlider::-webkit-slider-runnable-track {
+    height: 4px;
     border-radius: 2px;
-    padding: 0 1px;
-    margin: 0 -1px;
+    background: linear-gradient(to right, var(--accent-primary) var(--done), var(--border-dark) var(--done));
 }
 
-/* Already spoken words - subtle underline style */
-.tts-word-spoken {
-    background: rgba(52, 152, 219, 0.12);
+#ttsSlider::-moz-range-track {
+    height: 4px;
+    border-radius: 2px;
+    background: linear-gradient(to right, var(--accent-primary) var(--done), var(--border-dark) var(--done));
 }
 
-/* Current word being spoken - clear highlight */
-.tts-word-current {
-    background: rgba(52, 152, 219, 0.35);
-    color: #1a5276;
-}
-
-body.dark-mode .tts-word-spoken {
-    background: rgba(125, 184, 245, 0.1);
-}
-
-body.dark-mode .tts-word-current {
-    background: rgba(125, 184, 245, 0.3);
-    color: #d4e6f1;
-}
-
-/* ===== Click-to-Play Hover Effect ===== */
-body.tts-active #chapterContent p:hover,
-body.tts-active #chapterContent h1:hover,
-body.tts-active #chapterContent h2:hover,
-body.tts-active #chapterContent h3:hover,
-body.tts-active #chapterContent h4:hover,
-body.tts-active #chapterContent h5:hover,
-body.tts-active #chapterContent h6:hover,
-body.tts-active #chapterContent li:hover,
-body.tts-active #chapterContent blockquote:hover {
-    background: rgba(52, 152, 219, 0.05);
-    cursor: pointer;
-}
-
-body.dark-mode.tts-active #chapterContent p:hover,
-body.dark-mode.tts-active #chapterContent h1:hover,
-body.dark-mode.tts-active #chapterContent h2:hover,
-body.dark-mode.tts-active #chapterContent h3:hover,
-body.dark-mode.tts-active #chapterContent h4:hover,
-body.dark-mode.tts-active #chapterContent h5:hover,
-body.dark-mode.tts-active #chapterContent h6:hover,
-body.dark-mode.tts-active #chapterContent li:hover,
-body.dark-mode.tts-active #chapterContent blockquote:hover {
-    background: rgba(125, 184, 245, 0.05);
-}
-
-/* Don't show hover effect on currently playing segment */
-body.tts-active #chapterContent .tts-current:hover {
-    background: rgba(52, 152, 219, 0.1);
-}
-
-body.dark-mode.tts-active #chapterContent .tts-current:hover {
-    background: rgba(125, 184, 245, 0.08);
-}
-
-/* ===== Mobile Responsive ===== */
-@media (max-width: 768px) {
-    .tts-player {
-        height: auto;
-        flex-wrap: wrap;
-        padding: 8px 12px;
-        gap: 8px;
-    }
-
-    /* First row: controls */
-    .tts-controls-row {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        gap: 12px;
-        width: 100%;
-    }
-
-    /* Second row: progress */
-    .tts-progress-container {
-        width: 100%;
-        max-width: none;
-        order: -1;
-    }
-
-    .tts-progress {
-        height: 6px;
-    }
-
-    .tts-time {
-        font-size: 11px;
-        min-width: 70px;
-    }
-
-    .tts-speed {
-        font-size: 12px;
-        min-width: 45px;
-        padding: 6px 8px;
-    }
-
-    .tts-btn {
-        min-width: 40px;
-        height: 40px;
-        padding: 8px;
-    }
-
-    #ttsPlayPause {
-        min-width: 48px;
-        height: 48px;
-    }
-
-    /* Bottom padding for mobile */
-    body.tts-active #main {
-        padding-bottom: 100px;
-    }
-
-    .tts-speed-popup,
-    .tts-pitch-popup {
-        bottom: 110px;
-        left: 50%;
-        transform: translateX(-50%);
-    }
-
-    .tts-pitch {
-        font-size: 12px;
-        min-width: 35px;
-        padding: 6px 8px;
-    }
-}
-
-/* ===== Animations ===== */
-@keyframes tts-slide-up {
-    from {
-        transform: translateY(100%);
-    }
-    to {
-        transform: translateY(0);
-    }
-}
-
-@keyframes tts-fade-in {
-    from {
-        opacity: 0;
-    }
-    to {
-        opacity: 1;
-    }
-}
-
-/* Loading state for play button */
-#ttsPlayPause.loading {
-    position: relative;
-    color: transparent;
-}
-
-#ttsPlayPause.loading::after {
-    content: '';
-    position: absolute;
+#ttsSlider::-webkit-slider-thumb {
+    -webkit-appearance: none;
     width: 16px;
     height: 16px;
-    border: 2px solid white;
-    border-top-color: transparent;
+    margin-top: -6px;
     border-radius: 50%;
-    animation: tts-spin 0.8s linear infinite;
+    background: var(--accent-primary);
 }
 
-@keyframes tts-spin {
-    to {
-        transform: rotate(360deg);
+#ttsSlider::-moz-range-thumb {
+    width: 16px;
+    height: 16px;
+    border: none;
+    border-radius: 50%;
+    background: var(--accent-primary);
+}
+
+.tts-time {
+    min-width: 86px;
+    font-size: 0.8125rem;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    white-space: nowrap;
+}
+
+.tts-message {
+    flex: 1;
+    font-size: 0.875rem;
+    color: var(--text-primary);
+}
+
+.tts-message:empty { position: absolute; } /* takes no room, but stays there for screen readers */
+.has-message :is(#ttsSlider, .tts-time) { display: none; }
+
+/* ===== Back to the sentence being read ===== */
+.tts-follow {
+    position: absolute;
+    bottom: calc(100% + 12px);
+    left: 50%;
+    transform: translateX(-50%);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 40px;
+    padding: 0 16px 0 12px;
+    border: none;
+    border-radius: 999px;
+    background: var(--text-primary);
+    color: var(--bg-main);
+    font-family: inherit;
+    font-size: 0.875rem;
+    font-weight: 600;
+    line-height: 1;
+    white-space: nowrap;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+    cursor: pointer;
+}
+
+.tts-follow.is-above svg { transform: rotate(180deg); }
+
+.tts-hint {
+    position: absolute;
+    bottom: calc(100% + 12px);
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 12px 16px;
+    border-radius: 999px;
+    background: var(--text-primary);
+    color: var(--bg-main);
+    font-size: 0.875rem;
+    white-space: nowrap;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+    pointer-events: none;
+}
+
+.tts-follow:not([hidden]) ~ .tts-hint { display: none; }
+
+/* ===== Voice and speed ===== */
+.tts-settings {
+    position: absolute;
+    right: max(16px, env(safe-area-inset-right));
+    bottom: calc(100% + 10px);
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 14px 16px;
+    width: min(420px, calc(100vw - 24px));
+    padding: 16px;
+    border: 1px solid var(--border-medium);
+    border-radius: 14px;
+    background: var(--bg-main);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18);
+    font-size: 0.875rem;
+}
+
+.tts-settings select {
+    width: 100%;
+    height: 40px;
+    padding: 0 10px;
+    border: 1px solid var(--border-medium);
+    border-radius: 8px;
+    background: var(--bg-button);
+    color: var(--text-primary);
+    font: inherit;
+    font-size: 1rem; /* iOS zooms in on smaller ones */
+}
+
+.tts-speeds {
+    display: grid;
+    grid-template-columns: repeat(7, 1fr);
+    gap: 2px;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--bg-button-hover);
+}
+
+.tts-speeds button {
+    height: 36px;
+    padding: 0;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 0.8125rem;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+
+.tts-speeds button[aria-pressed="true"] {
+    background: var(--bg-main);
+    color: var(--text-primary);
+    font-weight: 600;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+}
+
+/* ===== Phones: big buttons across the whole width, within reach of the thumb ===== */
+@media (max-width: 600px) {
+    body { --tts-height: 116px; }
+
+    .tts-player {
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr) auto;
+        grid-template-rows: 44px 60px;
+        align-content: center;
+        gap: 4px 8px;
+        padding-left: max(8px, env(safe-area-inset-left));
+        padding-right: max(8px, env(safe-area-inset-right));
     }
+
+    #ttsSettingsBtn { grid-area: 1 / 1; }
+    .tts-place { grid-area: 1 / 2; gap: 10px; }
+    #ttsClose { grid-area: 1 / 3; }
+    .tts-controls { grid-area: 2 / 1 / 3 / 4; gap: 6px; }
+
+    #ttsSettingsBtn { background: var(--bg-button-hover); }
+    .tts-time { min-width: 0; }
+    .tts-message { text-align: center; }
+    #ttsSlider::-webkit-slider-thumb { width: 22px; height: 22px; margin-top: -9px; }
+    #ttsSlider::-moz-range-thumb { width: 22px; height: 22px; }
+
+    .tts-controls .tts-btn {
+        flex: 1 1 0;
+        width: auto;
+        height: 56px;
+        border-radius: 16px;
+    }
+    .tts-controls :is(#ttsPrevSentence, #ttsNextSentence) { background: var(--bg-button-hover); }
+    .tts-controls :is(#ttsPrevSentence, #ttsNextSentence):active { background: var(--border-medium); }
+    .tts-controls #ttsPlayPause { margin: 0; border-radius: 28px; }
+
+    /* A sheet over the player */
+    .tts-settings {
+        left: 0;
+        right: 0;
+        bottom: 100%;
+        grid-template-columns: minmax(0, 1fr);
+        gap: 8px;
+        width: auto;
+        padding: 16px 16px 20px;
+        border-width: 1px 0 0;
+        border-radius: 18px 18px 0 0;
+        box-shadow: 0 -8px 28px rgba(0, 0, 0, 0.18);
+    }
+    .tts-settings select { height: 48px; }
+    .tts-settings :is(select, .tts-speeds) { margin-bottom: 8px; }
+    .tts-speeds button { height: 44px; font-size: 0.9375rem; }
+    #ttsPitch { height: 40px; }
+    .tts-follow { min-height: 48px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .tts-player,
+    .tts-player.visible { transition: none; }
 }

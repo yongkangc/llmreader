@@ -1,913 +1,616 @@
 /**
- * TTS Player - Main UI and Control Logic
- * Integrates TtsEngine and TtsSegmenter with the reader UI
+ * The read-aloud player: reads the chapter sentence by sentence, marks the one being read, and
+ * lets the reader move between sentences with buttons, keys, the slider, or by tapping the text.
  */
-
 const TtsPlayer = {
-    // State
+    CONTINUE_KEY: 'tts_continue', // set when the page is left while reading
+    CONTINUE_WITHIN: 30000, // ms
+    NOT_TAPPABLE: 'a, button, input, select, textarea, label, summary, img, video, audio, mark.highlight, .inline-note, .note-editor',
+
     state: {
-        isActive: false,        // Player visible
-        isPlaying: false,       // Currently speaking
-        segments: [],           // Array of segments
-        currentIndex: 0,        // Current segment index
-        speed: 1.0,             // Playback rate
-        pitch: 1.0,             // Voice pitch (0.5 to 2.0)
-        voice: null,            // Selected voice
-        autoScroll: true,       // Scroll to current paragraph
-        highlightText: true,    // Highlight current paragraph
-        // Word tracking state
-        wordTrackingEnabled: false,
-        wordTrackingElement: null,  // The actual element that has modified HTML
-        currentSegmentText: '',
-        wordSpans: [],
-        segmentClickHandlers: [], // Store handlers for cleanup
+        isActive: false,    // the player is open
+        isPlaying: false,
+        isFollowing: true,  // the page moves along; false once the reader scrolls away
+        sentences: [],
+        index: 0,
+        word: null,         // position in the sentence of the word being read
+        speed: 1,
+        pitch: 1
     },
+    secondsBefore: [0],     // time to read all before each sentence, at normal speed
+    voiceInUse: null,
+    wakeLock: null,
+    isAutoScrolling: false, // the player is moving the page, not the reader
+    isDismissing: false,    // the tap going on only closes something
+    playTimer: null,
+    scrollTimer: null,
+    scrollFrame: null,
+    markFrame: null,
 
-    // DOM Elements (cached)
-    elements: {
-        player: null,
-        playPauseBtn: null,
-        progressFill: null,
-        timeDisplay: null,
-        speedBtn: null,
-        speedPopup: null,
-        pitchBtn: null,
-        pitchPopup: null,
-        ttsBtn: null,
-    },
+    init() {
+        this.bookId = READER.bookId;
+        this.chapterIndex = READER.chapterIndex;
+        this.language = READER.language || 'en';
+        this.main = document.getElementById('main');
+        this.content = document.getElementById('chapterContent');
+        this.player = document.getElementById('ttsPlayer');
+        this.settings = document.getElementById('ttsSettings');
+        this.slider = document.getElementById('ttsSlider');
+        const byId = id => document.getElementById(id);
 
-    // Book context (set from reader.html)
-    bookId: null,
-    chapterIndex: null,
+        this.state.speed = parseFloat(localStorage.getItem('tts_speed')) || 1;
+        this.state.pitch = parseFloat(localStorage.getItem('tts_pitch')) || 1;
+        this.showSettings();
+        TtsEngine.onVoicesChanged(() => this.onVoicesChanged());
 
-    // Timing
-    segmentStartTime: null,
-    progressInterval: null,
+        const onClick = (id, action) => byId(id).addEventListener('click', event => {
+            action();
+            // After a mouse click, Space should play or pause, not press the same button again
+            if (event.detail) event.currentTarget.blur();
+        });
+        onClick('ttsBtn', () => this.toggle());
+        onClick('ttsPlayPause', () => this.playPause());
+        onClick('ttsPrevSentence', () => this.moveBySentence(-1));
+        onClick('ttsNextSentence', () => this.moveBySentence(1));
+        onClick('ttsPrevParagraph', () => this.moveByParagraph(-1));
+        onClick('ttsNextParagraph', () => this.moveByParagraph(1));
+        onClick('ttsClose', () => this.close());
+        onClick('ttsFollow', () => this.follow());
+        onClick('ttsSettingsBtn', () => this.toggleSettings());
 
-    /**
-     * Initialize the TTS player
-     */
-    init: function(bookId, chapterIndex) {
-        this.bookId = bookId;
-        this.chapterIndex = chapterIndex;
-
-        // Cache DOM elements
-        this.elements.player = document.getElementById('ttsPlayer');
-        this.elements.playPauseBtn = document.getElementById('ttsPlayPause');
-        this.elements.progressFill = document.getElementById('ttsProgressFill');
-        this.elements.timeDisplay = document.getElementById('ttsTime');
-        this.elements.speedBtn = document.getElementById('ttsSpeed');
-        this.elements.speedPopup = document.getElementById('ttsSpeedPopup');
-        this.elements.pitchBtn = document.getElementById('ttsPitch');
-        this.elements.pitchPopup = document.getElementById('ttsPitchPopup');
-        this.elements.ttsBtn = document.getElementById('ttsBtn');
-
-        // Load saved settings
-        this.loadSettings();
-
-        // Initialize TTS engine
-        TtsEngine.init().then((voices) => {
-            console.log('TTS initialized with', voices.length, 'voices');
-
-            // Set up engine callbacks
-            TtsEngine.onEnd = () => this.onSegmentEnd();
-            TtsEngine.onError = (e) => this.onError(e);
-        }).catch((err) => {
-            console.error('TTS init failed:', err);
+        this.slider.addEventListener('input', () => this.moveTo(Number(this.slider.value)));
+        byId('ttsVoice').addEventListener('change', event => {
+            localStorage.setItem(this.voiceKey(), event.target.value);
+            this.restart();
+        });
+        byId('ttsPitch').addEventListener('input', event => this.setPitch(Number(event.target.value)));
+        byId('ttsSpeeds').addEventListener('click', event => {
+            const button = event.target.closest('button');
+            if (!button) return;
+            this.setSpeed(Number(button.dataset.speed));
+            if (event.detail) button.blur();
+        });
+        document.addEventListener('click', event => {
+            if (!event.target.closest('#ttsSettings, #ttsSettingsBtn')) this.toggleSettings(false);
         });
 
-        // Set up keyboard shortcuts
-        this.setupKeyboardShortcuts();
-
-        // Set up click outside to close speed/pitch popups
-        document.addEventListener('click', (e) => {
-            if (!e.target.closest('.tts-speed') && !e.target.closest('.tts-speed-popup')) {
-                this.hideSpeedPopup();
-            }
-            if (!e.target.closest('.tts-pitch') && !e.target.closest('.tts-pitch-popup')) {
-                this.hidePitchPopup();
-            }
+        this.main.addEventListener('pointerdown', () => { this.isDismissing = this.hasSomethingToDismiss(); }, true);
+        this.content.addEventListener('click', event => this.onTextClick(event));
+        this.main.addEventListener('scroll', () => this.onScroll(), { passive: true });
+        this.main.addEventListener('scrollend', () => this.onScrolled());
+        ['wheel', 'touchmove', 'pointerdown'].forEach(type =>
+            this.main.addEventListener(type, () => { this.isAutoScrolling = false; }, { passive: true }));
+        // Highlights and notes added while reading replace the text that is marked
+        this.contentObserver = new MutationObserver(() => {
+            cancelAnimationFrame(this.markFrame);
+            this.markFrame = requestAnimationFrame(() => this.mark());
         });
 
-        // Save position before page unload
-        window.addEventListener('beforeunload', () => {
-            if (this.state.isActive) {
-                this.savePosition();
-            }
+        // Before the reader's own keys, which would scroll the page
+        document.addEventListener('keydown', event => this.onKey(event), true);
+        document.addEventListener('keydown', event => this.onEscape(event));
+
+        window.addEventListener('pagehide', () => this.onLeave());
+        document.addEventListener('visibilitychange', () => this.onReturn());
+        this.continueFromLastChapter();
+    },
+
+    // ===== Opening and closing =====
+
+    toggle() {
+        if (this.state.isActive) this.close();
+        else this.start();
+    },
+
+    start({ isContinuing = false } = {}) {
+        const { state } = this;
+        state.sentences = TtsSegmenter.segment(this.content);
+        state.isActive = true;
+        this.secondsBefore = [0];
+        state.sentences.forEach(({ text }, i) => this.secondsBefore.push(this.secondsBefore[i] + TtsEngine.seconds(text, 1)));
+        this.slider.max = Math.max(0, state.sentences.length - 1);
+        document.body.classList.add('tts-active');
+        this.player.classList.add('visible');
+        this.player.inert = false;
+        this.contentObserver.observe(this.content, { childList: true, subtree: true });
+
+        if (!TtsEngine.isSupported) this.showMessage("This browser can't read aloud");
+        else if (!state.sentences.length) this.showMessage('This chapter has no text to read');
+        else {
+            state.index = this.startIndex(isContinuing);
+            this.showHint();
+            this.play();
+        }
+        this.showState();
+    },
+
+    /** The sentence reading stopped at if it is on the screen, or else the first one there. */
+    startIndex(isContinuing) {
+        const { sentences } = this.state;
+        const saved = isContinuing ? -1 : this.savedIndex();
+        if (saved >= 0 && this.isOnScreen(this.rectOf(saved))) return saved;
+        if (this.main.scrollTop < 8) return 0;
+        const first = TtsSegmenter.firstVisible(sentences, this.readingArea().top);
+        return first < 0 ? sentences.length - 1 : first; // below the text there can be a picture
+    },
+
+    close() {
+        this.pause();
+        // Closed with the keyboard: go back to where it was opened
+        if (this.player.contains(document.activeElement)) document.getElementById('ttsBtn').focus();
+        this.state.isActive = false;
+        this.state.sentences = [];
+        this.contentObserver.disconnect();
+        this.mark();
+        this.setFollowing(true);
+        this.hideHint();
+        this.toggleSettings(false);
+        this.player.classList.remove('visible');
+        this.player.inert = true;
+        document.body.classList.remove('tts-active');
+        this.showState();
+    },
+
+    // ===== Playing =====
+
+    play() {
+        const { state } = this;
+        if (!state.sentences.length || !TtsEngine.isSupported) return;
+        clearTimeout(this.playTimer);
+        state.isPlaying = true;
+        this.showMessage('');
+        this.showSentence();
+        this.follow();
+        this.voiceInUse = this.currentVoice();
+        TtsEngine.read(state.sentences.map(({ text }) => text), state.index, {
+            voice: this.voiceInUse,
+            lang: this.language,
+            rate: state.speed,
+            pitch: state.pitch,
+            onSentence: index => {
+                state.index = index;
+                this.showSentence();
+                if (state.isFollowing) this.scrollToSentence();
+                else if (this.isOnScreen(this.rectOf(index))) this.setFollowing(true); // caught up
+            },
+            onWord: charIndex => {
+                state.word = charIndex;
+                this.mark();
+            },
+            onEnd: () => this.onChapterEnd(),
+            onError: code => this.onError(code)
+        });
+        this.showState();
+    },
+
+    /** Stops; playing again starts the same sentence over. */
+    pause() {
+        clearTimeout(this.playTimer);
+        TtsEngine.stop();
+        this.state.isPlaying = false;
+        this.showState();
+    },
+
+    playPause() {
+        if (this.state.isPlaying) this.pause();
+        else this.play();
+    },
+
+    /** Read the current sentence again, e.g. with another voice. */
+    restart() {
+        if (this.state.isPlaying) this.moveTo(this.state.index);
+    },
+
+    onChapterEnd() {
+        localStorage.removeItem(this.positionKey()); // next time from the start
+        if (READER.nextIdx !== null) {
+            // isPlaying stays on, so the next page goes on reading (see onLeave)
+            window.location.href = `${READER.root}/read/${this.bookId}/${READER.nextIdx}`;
+            return;
+        }
+        this.pause();
+        this.state.index = 0;
+        this.showSentence();
+        localStorage.removeItem(this.positionKey());
+        this.showMessage('End of the book');
+    },
+
+    onError(code) {
+        if (document.hidden) return; // another app is open: see onReturn
+        this.pause();
+        const messages = {
+            'not-allowed': 'Tap play to read aloud',
+            'not-started': 'Tap play to read aloud',
+            interrupted: 'Tap play to go on',
+            canceled: 'Tap play to go on',
+            network: 'This voice needs the internet. Try another one.'
+        };
+        this.showMessage(messages[code] ?? (TtsEngine.voices().length
+            ? "This voice isn't working. Try another one." : 'This device has no voices to read with'));
+    },
+
+    onLeave() {
+        const { isPlaying } = this.state;
+        this.pause(); // or it would go on over the next page
+        if (isPlaying) {
+            sessionStorage.setItem(this.CONTINUE_KEY, JSON.stringify({ bookId: this.bookId, chapterIndex: this.chapterIndex, time: Date.now() }));
+        }
+    },
+
+    /** Phones stop the voice when the screen locks or another app is opened. */
+    onReturn() {
+        if (document.hidden || !this.state.isPlaying) return;
+        this.keepAwake();
+        setTimeout(() => {
+            if (!document.hidden && this.state.isPlaying && !TtsEngine.synth.speaking) this.play();
+        }, 600);
+    },
+
+    /** Keep the screen on while reading: locking the phone would stop the voice. */
+    async keepAwake() {
+        if (!this.state.isPlaying) {
+            this.wakeLock?.release();
+            this.wakeLock = null;
+            return;
+        }
+        if (this.wakeLock && !this.wakeLock.released) return;
+        try {
+            const lock = await navigator.wakeLock?.request('screen');
+            this.wakeLock?.release();
+            this.wakeLock = lock ?? null;
+            if (!this.state.isPlaying) this.keepAwake();
+        } catch {
+            // Not allowed, e.g. to save power
+        }
+    },
+
+    /** Go on reading when the page before was left for this chapter while reading. */
+    async continueFromLastChapter() {
+        const saved = this.parse(sessionStorage.getItem(this.CONTINUE_KEY));
+        sessionStorage.removeItem(this.CONTINUE_KEY);
+        if (!saved || saved.bookId !== this.bookId || Date.now() - saved.time > this.CONTINUE_WITHIN) return;
+        if (Math.abs(saved.chapterIndex - this.chapterIndex) !== 1) return;
+        await this.waitForVoices();
+        // The page still has to jump to its anchor
+        if (location.hash && document.readyState !== 'complete') await new Promise(resolve => window.addEventListener('load', resolve, { once: true }));
+        if (this.state.isActive) return;
+        this.start({ isContinuing: true });
+        // Pages with only a picture don't stop the reading
+        if (!this.state.sentences.length && saved.chapterIndex < this.chapterIndex && READER.nextIdx !== null) {
+            this.state.isPlaying = true;
+            this.onChapterEnd();
+        }
+    },
+
+    /** The chosen voice can be missing right after the page opens. */
+    waitForVoices() {
+        return new Promise(resolve => {
+            if (TtsEngine.voices().length) resolve();
+            TtsEngine.onVoicesChanged(resolve);
+            setTimeout(resolve, 1000);
         });
     },
 
-    /**
-     * Toggle TTS - main entry point from speaker button
-     */
-    toggle: function() {
-        if (this.state.isActive) {
-            // Close player
-            this.close();
+    // ===== Moving =====
+
+    moveTo(index) {
+        const { state } = this;
+        if (!state.sentences.length) return;
+        state.index = Math.min(Math.max(index, 0), state.sentences.length - 1);
+        this.showMessage('');
+        this.showSentence();
+        this.follow();
+        if (!state.isPlaying) return;
+        // Read once the reader stops: they may be pressing next several times
+        TtsEngine.stop();
+        clearTimeout(this.playTimer);
+        this.playTimer = setTimeout(() => this.play(), 180);
+    },
+
+    moveBySentence(step) {
+        const { sentences, index } = this.state;
+        if (step < 0 || index < sentences.length - 1) this.moveTo(index + step);
+    },
+
+    /** Back goes to the start of this paragraph first. */
+    moveByParagraph(step) {
+        const { sentences, index } = this.state;
+        if (!sentences.length) return;
+        const startOf = i => sentences.findIndex(({ paragraph }) => paragraph === sentences[i].paragraph);
+        if (step > 0) {
+            const next = sentences.findIndex(({ paragraph }) => paragraph > sentences[index].paragraph);
+            if (next >= 0) this.moveTo(next);
         } else {
-            // Start TTS
-            this.start();
+            const start = startOf(index);
+            this.moveTo(start < index || index === 0 ? start : startOf(index - 1));
         }
     },
 
-    /**
-     * Start TTS playback
-     */
-    start: function() {
-        const content = document.getElementById('chapterContent');
-        if (!content) {
-            console.error('No chapter content found');
-            return;
-        }
+    /** Whether a tap on the text now closes something, like a selection or a menu. */
+    hasSomethingToDismiss() {
+        return !getSelection().isCollapsed || !this.settings.hidden
+            || document.body.classList.contains('sidebar-open')
+            || !!document.querySelector('.highlight-popup.show, .note-editor.show');
+    },
 
-        // Segment content
-        this.state.segments = TtsSegmenter.segmentContent(content);
-
-        if (this.state.segments.length === 0) {
-            alert('No readable content found in this chapter.');
-            return;
-        }
-
-        // Load saved position for this chapter
-        const savedIndex = this.loadPosition();
-
-        // Find starting index (saved position or first visible)
-        const mainContainer = document.getElementById('main');
-        let startIndex = savedIndex;
-
-        if (startIndex === null || startIndex >= this.state.segments.length) {
-            // No saved position or invalid, start from visible paragraph
-            startIndex = TtsSegmenter.findVisibleSegmentIndex(this.state.segments, mainContainer);
-        }
-
-        this.state.currentIndex = startIndex;
-
-        // Add click handlers for click-to-play
-        this.addSegmentClickHandlers();
-
-        // Show player
-        this.showPlayer();
-
-        // Start speaking
-        this.state.isActive = true;
+    onTextClick(event) {
+        const { state } = this;
+        if (!state.isActive || this.isDismissing || event.target.closest(this.NOT_TAPPABLE) || !getSelection().isCollapsed) return;
+        const { clientX: x, clientY: y } = event;
+        const position = document.caretPositionFromPoint?.(x, y);
+        const range = position ? null : document.caretRangeFromPoint?.(x, y);
+        const node = position?.offsetNode ?? range?.startContainer;
+        const index = TtsSegmenter.sentenceAt(state.sentences, node, position?.offset ?? range?.startOffset);
+        if (index < 0) return;
+        // The nearest text is found for a click in the margin too
+        const isOnText = this.rectsOf(index).some(rect =>
+            x > rect.left - 8 && x < rect.right + 8 && y > rect.top - 8 && y < rect.bottom + 8);
+        if (!isOnText) return;
+        this.hideHint(true);
+        state.index = index;
         this.play();
     },
 
-    /**
-     * Play current segment
-     */
-    play: function() {
-        if (this.state.currentIndex >= this.state.segments.length) {
-            // Reached end
-            this.onChapterEnd();
+    onKey(event) {
+        const { target, key } = event;
+        if (!this.state.isActive || event.altKey || event.ctrlKey || event.metaKey) return;
+        if (target !== this.slider && target.closest?.('input, textarea, select, [contenteditable]')) return;
+        if (this.settings.contains(target)) return;
+        if (event.shiftKey && !getSelection().isCollapsed) return; // changing the selection
+
+        const step = { ArrowUp: -1, ArrowDown: 1, '[': -1, ']': 1 }[key];
+        if (step) {
+            event.preventDefault();
+            if (event.shiftKey) this.moveByParagraph(step);
+            else this.moveBySentence(step);
+        } else if (key === ' ' && (target === this.slider || !target.closest?.('a, button, summary'))) {
+            event.preventDefault();
+            if (!event.repeat) this.playPause();
+        } else if (target === this.slider && /^Arrow(Left|Right)$/.test(key)) {
+            event.stopPropagation(); // moves the slider
+        }
+    },
+
+    /** Other things that Escape closes come first; some look at it only once all handlers ran. */
+    onEscape(event) {
+        if (event.key !== 'Escape' || !this.state.isActive) return;
+        const isSidebarOpen = window.innerWidth <= 768 && document.body.classList.contains('sidebar-open');
+        if (event.defaultPrevented || isSidebarOpen || event.target.closest?.('textarea, input:not(#ttsSlider, #ttsPitch)')) return;
+        event.preventDefault();
+        if (this.settings.hidden) this.close();
+        else {
+            if (this.settings.contains(document.activeElement)) document.getElementById('ttsSettingsBtn').focus();
+            this.toggleSettings(false);
+        }
+    },
+
+    // ===== Keeping the sentence on the screen =====
+
+    rectsOf(index) {
+        const sentence = this.state.sentences[index];
+        return sentence ? TtsSegmenter.sentenceRanges(sentence).flatMap(range => Array.from(range.getClientRects())) : [];
+    },
+
+    rectOf(index) {
+        const rects = this.rectsOf(index).filter(({ width, height }) => width && height);
+        return rects.length && { top: Math.min(...rects.map(rect => rect.top)), bottom: Math.max(...rects.map(rect => rect.bottom)) };
+    },
+
+    /** Part of the window where text isn't covered by the toolbar or the player. */
+    readingArea() {
+        const { top, bottom } = this.main.getBoundingClientRect();
+        const covered = this.state.isActive ? this.player.offsetHeight : 0;
+        return { top: top + 56, bottom: bottom - covered - 8 };
+    },
+
+    isOnScreen(rect) {
+        const area = this.readingArea();
+        return !!rect && rect.bottom > area.top && rect.top < area.bottom;
+    },
+
+    scrollToSentence() {
+        const rect = this.rectOf(this.state.index);
+        if (!rect) return;
+        const area = this.readingArea();
+        const height = area.bottom - area.top;
+        const isComfortable = rect.top >= area.top && rect.bottom <= area.bottom - height * 0.1;
+        if (isComfortable) return;
+        const space = Math.max(0, height - (rect.bottom - rect.top));
+        const distance = rect.top - (area.top + Math.min(height * 0.2, space / 2));
+        const isFar = Math.abs(distance) > height * 2 || matchMedia('(prefers-reduced-motion: reduce)').matches;
+        this.isAutoScrolling = true;
+        clearTimeout(this.scrollTimer);
+        this.scrollTimer = setTimeout(() => this.onScrolled(), 1200); // without scrollend
+        this.main.scrollBy({ top: distance, behavior: isFar ? 'instant' : 'smooth' });
+    },
+
+    /** Our own scrolling is over; the reader may have scrolled meanwhile. */
+    onScrolled() {
+        this.isAutoScrolling = false;
+        this.onScroll();
+    },
+
+    follow() {
+        this.setFollowing(true);
+        this.scrollToSentence();
+    },
+
+    setFollowing(isFollowing) {
+        this.state.isFollowing = isFollowing;
+        document.getElementById('ttsFollow').hidden = isFollowing;
+    },
+
+    /** Leave the page alone once the reader scrolls away, until the sentence is back in sight. */
+    onScroll() {
+        if (!this.state.isActive || !this.state.sentences.length || this.isAutoScrolling || this.scrollFrame) return;
+        this.scrollFrame = requestAnimationFrame(() => {
+            this.scrollFrame = null;
+            if (!this.state.isActive || this.isAutoScrolling) return;
+            const rect = this.rectOf(this.state.index);
+            this.setFollowing(this.isOnScreen(rect));
+            document.getElementById('ttsFollow').classList.toggle('is-above', !!rect && rect.top < this.readingArea().top);
+        });
+    },
+
+    // ===== Showing =====
+
+    showSentence() {
+        const { sentences, index } = this.state;
+        this.state.word = null;
+        this.mark();
+        this.savePosition();
+        this.slider.value = index;
+        this.slider.style.setProperty('--done', `${sentences.length > 1 ? index / (sentences.length - 1) * 100 : 0}%`);
+        this.slider.setAttribute('aria-valuetext', `Sentence ${index + 1} of ${sentences.length}`);
+        this.showTimeLeft();
+    },
+
+    showTimeLeft() {
+        const { sentences, index, speed } = this.state;
+        if (!sentences.length) return;
+        const minutes = Math.round((this.secondsBefore[sentences.length] - this.secondsBefore[index]) / speed / 60);
+        document.getElementById('ttsTime').textContent = minutes < 1 ? '<1 min left'
+            : minutes < 60 ? `${minutes} min left` : `${Math.floor(minutes / 60)} h ${minutes % 60} min left`;
+    },
+
+    /** Mark the sentence and word being read, without changing the chapter's HTML. */
+    mark() {
+        const { isActive, sentences, index, word } = this.state;
+        const sentence = isActive ? sentences[index] : null;
+        if (typeof CSS === 'undefined' || !CSS.highlights) {
+            document.querySelectorAll('.tts-current').forEach(element => element.classList.remove('tts-current'));
+            sentence?.parts.forEach(({ element }) => element.classList.add('tts-current'));
             return;
         }
-
-        const segment = this.state.segments[this.state.currentIndex];
-
-        // Restore previous segment's HTML if word tracking was active
-        if (this.state.wordTrackingEnabled) {
-            this.restoreSegmentHtml();
-        }
-
-        // Highlight current segment
-        if (this.state.highlightText) {
-            this.highlightSegment(this.state.currentIndex);
-        }
-
-        // Auto-scroll
-        if (this.state.autoScroll) {
-            this.scrollToSegment(this.state.currentIndex);
-        }
-
-        // Update UI
-        this.state.isPlaying = true;
-        this.updatePlayPauseButton();
-        this.updateProgress();
-        this.updateTtsButton();
-
-        // Get voice
-        const savedVoiceName = localStorage.getItem('tts_voiceName');
-        const voice = TtsEngine.getBestVoice(savedVoiceName);
-
-        // Record start time for progress estimation
-        this.segmentStartTime = Date.now();
-
-        // Start progress interval
-        this.startProgressInterval();
-
-        // Prepare word tracking (Chrome/Edge only)
-        if (TtsEngine.supportsWordTracking()) {
-            this.prepareWordTracking(segment);
-        }
-
-        // Set up boundary callback for word tracking
-        TtsEngine.onBoundary = (e) => this.onWordBoundary(e);
-
-        // Speak
-        TtsEngine.speak(segment.text, {
-            voice: voice,
-            rate: this.state.speed,
-            pitch: this.state.pitch,
-            volume: 1.0
-        });
+        const show = (name, ranges) => {
+            if (ranges.length) CSS.highlights.set(name, new Highlight(...ranges));
+            else CSS.highlights.delete(name);
+        };
+        show('tts-sentence', sentence ? TtsSegmenter.sentenceRanges(sentence) : []);
+        const wordRange = sentence && word !== null && TtsSegmenter.wordRange(sentence, word);
+        show('tts-word', wordRange ? [wordRange] : []);
+        const wordHighlight = CSS.highlights.get('tts-word');
+        if (wordHighlight) wordHighlight.priority = 1;
     },
 
-    /**
-     * Pause playback
-     */
-    pause: function() {
-        TtsEngine.pause();
-        this.state.isPlaying = false;
-        this.updatePlayPauseButton();
-        this.updateTtsButton();
-        this.stopProgressInterval();
+    showState() {
+        const { isActive, isPlaying } = this.state;
+        const button = document.getElementById('ttsPlayPause');
+        button.classList.toggle('playing', isPlaying);
+        button.title = isPlaying ? 'Pause (Space)' : 'Play (Space)';
+        button.setAttribute('aria-label', isPlaying ? 'Pause' : 'Play');
+        const opener = document.getElementById('ttsBtn');
+        opener.classList.toggle('active', isActive);
+        opener.setAttribute('aria-pressed', isActive);
+        this.keepAwake();
     },
 
-    /**
-     * Resume playback
-     */
-    resume: function() {
-        TtsEngine.resume();
-        this.state.isPlaying = true;
-        this.updatePlayPauseButton();
-        this.updateTtsButton();
-        this.startProgressInterval();
+    showMessage(text) {
+        document.getElementById('ttsMessage').textContent = text;
+        this.player.classList.toggle('has-message', !!text);
     },
 
-    /**
-     * Toggle play/pause
-     */
-    playPause: function() {
-        if (TtsEngine.isPaused()) {
-            this.resume();
-        } else if (TtsEngine.isSpeaking()) {
-            this.pause();
-        } else {
-            // Not speaking, start from current segment
-            this.play();
-        }
+    /** Tell once that the text can be tapped. */
+    showHint() {
+        if (localStorage.getItem('tts_hint_seen')) return;
+        document.getElementById('ttsHint').hidden = false;
+        setTimeout(() => this.hideHint(true), 6000);
     },
 
-    /**
-     * Stop playback completely
-     */
-    stop: function() {
-        TtsEngine.stop();
-        this.state.isPlaying = false;
-        this.stopProgressInterval();
-        this.updatePlayPauseButton();
-        this.updateTtsButton();
+    hideHint(wasSeen = false) {
+        document.getElementById('ttsHint').hidden = true;
+        if (wasSeen) localStorage.setItem('tts_hint_seen', '1');
     },
 
-    /**
-     * Internal method - cancel speech without UI updates
-     * Used by skip functions to avoid play/pause button flicker
-     */
-    _cancelSpeech: function() {
-        TtsEngine.stop();
-        this.stopProgressInterval();
+    // ===== Voice, speed and pitch =====
+
+    toggleSettings(isOpen = this.settings.hidden) {
+        this.settings.hidden = !isOpen;
+        document.getElementById('ttsSettingsBtn').setAttribute('aria-expanded', isOpen);
+        if (isOpen) this.showSettings();
     },
 
-    /**
-     * Close player
-     */
-    close: function() {
-        // Save position before closing
-        this.savePosition();
-
-        // Restore segment HTML if word tracking was active
-        if (this.state.wordTrackingEnabled) {
-            this.restoreSegmentHtml();
-        }
-
-        // Remove click handlers
-        this.removeSegmentClickHandlers();
-
-        // Stop speech
-        this.stop();
-
-        // Remove highlight
-        this.removeHighlight();
-
-        // Hide player
-        this.hidePlayer();
-
-        // Reset state
-        this.state.isActive = false;
-        this.state.segments = [];
-        this.state.currentIndex = 0;
-        this.state.wordTrackingEnabled = false;
-        this.state.wordTrackingElement = null;
-        this.state.wordSpans = [];
-
-        // Update button
-        this.updateTtsButton();
+    showSettings() {
+        const { speed, pitch } = this.state;
+        const button = document.getElementById('ttsSettingsBtn');
+        button.textContent = `${speed}×`;
+        button.setAttribute('aria-label', `Voice and speed, ${speed}×`);
+        document.querySelectorAll('#ttsSpeeds button').forEach(button =>
+            button.setAttribute('aria-pressed', Number(button.dataset.speed) === speed));
+        document.getElementById('ttsPitch').value = pitch;
+        this.showVoices();
     },
 
-    /**
-     * Go to previous segment
-     */
-    prevSegment: function() {
-        if (this.state.currentIndex > 0) {
-            this._cancelSpeech();  // Use internal method to avoid UI flicker
-            this.state.currentIndex--;
-            this.play();
-        }
+    showVoices() {
+        const matching = TtsEngine.voicesFor(this.language);
+        const select = document.getElementById('ttsVoice');
+        const options = (matching.length ? matching : TtsEngine.voices())
+            .map(voice => new Option(this.voiceLabel(voice), voice.voiceURI));
+        if (!matching.length) options.unshift(new Option('Browser default', ''));
+        select.replaceChildren(...options);
+        select.disabled = options.length < 2;
+        select.value = this.currentVoice()?.voiceURI ?? '';
     },
 
-    /**
-     * Go to next segment
-     */
-    nextSegment: function() {
-        if (this.state.currentIndex < this.state.segments.length - 1) {
-            this._cancelSpeech();  // Use internal method to avoid UI flicker
-            this.state.currentIndex++;
-            this.play();
-        }
+    onVoicesChanged() {
+        this.showVoices();
+        if (this.state.isPlaying && !this.voiceInUse && this.currentVoice()) this.restart();
     },
 
-    /**
-     * Play from a specific segment (click-to-play)
-     */
-    playFromSegment: function(index) {
-        if (index >= 0 && index < this.state.segments.length) {
-            this._cancelSpeech();
-            this.state.currentIndex = index;
-            this.play();
-        }
+    /** 'Aria · US' for 'Microsoft Aria Online (Natural) - English (United States)' */
+    voiceLabel({ name, lang }) {
+        const region = lang.replace('_', '-').split('-').find((part, i) => i && /^[A-Za-z]{2}$/.test(part));
+        const short = name.replace(/^Microsoft\s+/, '').replace(/\s+-\s+.*$/, '').replace(/\s+Online\b/, '');
+        return region ? `${short} · ${region.toUpperCase()}` : short;
     },
 
-    /**
-     * Called when a segment finishes
-     */
-    onSegmentEnd: function() {
-        this.stopProgressInterval();
-
-        // Move to next segment
-        this.state.currentIndex++;
-
-        if (this.state.currentIndex < this.state.segments.length) {
-            // Continue to next segment
-            this.play();
-        } else {
-            // Chapter finished
-            this.onChapterEnd();
-        }
+    voiceKey() {
+        return `tts_voice_${TtsEngine.baseLanguage(this.language)}`;
     },
 
-    /**
-     * Called when chapter ends
-     */
-    onChapterEnd: function() {
-        this.state.isPlaying = false;
-        this.updatePlayPauseButton();
-        this.updateTtsButton();
-        this.removeHighlight();
-
-        // Clear saved position (chapter complete)
-        this.clearPosition();
-
-        // Update progress to 100%
-        if (this.elements.progressFill) {
-            this.elements.progressFill.style.width = '100%';
-        }
+    currentVoice() {
+        const saved = localStorage.getItem(this.voiceKey());
+        return TtsEngine.voices().find(({ voiceURI }) => voiceURI === saved) ?? TtsEngine.voicesFor(this.language)[0] ?? null;
     },
 
-    /**
-     * Called on TTS error
-     */
-    onError: function(event) {
-        // 'interrupted'/'canceled' are normal when skipping or stopping.
-        const code = event && event.error;
-        if (code === 'interrupted' || code === 'canceled') return;
-        console.error('TTS Error:', event);
-        this.state.isPlaying = false;
-        this.updatePlayPauseButton();
-        if (this.elements.timeDisplay) {
-            this.elements.timeDisplay.textContent = code === 'not-allowed'
-                ? 'Tap play to start'
-                : 'Read-aloud unavailable on this device';
-        }
-    },
-
-    /**
-     * Set playback speed
-     */
-    setSpeed: function(speed) {
+    setSpeed(speed) {
         this.state.speed = speed;
         localStorage.setItem('tts_speed', speed);
-
-        // Update button text
-        if (this.elements.speedBtn) {
-            this.elements.speedBtn.textContent = speed + 'x';
-        }
-
-        // Update popup active state
-        this.updateSpeedPopup();
-
-        // Hide popup
-        this.hideSpeedPopup();
-
-        // If currently playing, restart with new speed
-        if (this.state.isPlaying) {
-            const currentIndex = this.state.currentIndex;
-            this.stop();
-            this.state.currentIndex = currentIndex;
-            this.play();
-        }
+        this.showSettings();
+        this.showTimeLeft();
+        this.restart();
     },
 
-    /**
-     * Toggle speed popup
-     */
-    toggleSpeedPopup: function() {
-        if (this.elements.speedPopup) {
-            this.elements.speedPopup.classList.toggle('visible');
-            this.updateSpeedPopup();
-
-            // Position popup above speed button
-            if (this.elements.speedPopup.classList.contains('visible')) {
-                const btnRect = this.elements.speedBtn.getBoundingClientRect();
-                this.elements.speedPopup.style.left = (btnRect.left + btnRect.width / 2 - 35) + 'px';
-            }
-        }
-    },
-
-    /**
-     * Hide speed popup
-     */
-    hideSpeedPopup: function() {
-        if (this.elements.speedPopup) {
-            this.elements.speedPopup.classList.remove('visible');
-        }
-    },
-
-    /**
-     * Update speed popup active state
-     */
-    updateSpeedPopup: function() {
-        if (this.elements.speedPopup) {
-            const buttons = this.elements.speedPopup.querySelectorAll('button');
-            buttons.forEach(btn => {
-                const btnSpeed = parseFloat(btn.textContent);
-                btn.classList.toggle('active', btnSpeed === this.state.speed);
-            });
-        }
-    },
-
-    // ===== Pitch Control =====
-
-    /**
-     * Set voice pitch
-     */
-    setPitch: function(pitch) {
+    setPitch(pitch) {
         this.state.pitch = pitch;
         localStorage.setItem('tts_pitch', pitch);
+        this.restart();
+    },
 
-        // Update button text
-        if (this.elements.pitchBtn) {
-            this.elements.pitchBtn.textContent = pitch.toFixed(1);
+    // ===== Where reading stopped =====
+
+    positionKey() {
+        return `tts_sentence_${this.bookId}_${this.chapterIndex}`;
+    },
+
+    savePosition() {
+        const { sentences, index } = this.state;
+        localStorage.setItem(this.positionKey(), JSON.stringify({ index, text: sentences[index].text.slice(0, 60) }));
+    },
+
+    savedIndex() {
+        const saved = this.parse(localStorage.getItem(this.positionKey()));
+        // The text differs if the book was imported again since
+        return saved && this.state.sentences[saved.index]?.text.startsWith(saved.text) ? saved.index : -1;
+    },
+
+    parse(json) {
+        try {
+            return JSON.parse(json);
+        } catch {
+            return null;
         }
-
-        // Update popup active state
-        this.updatePitchPopup();
-
-        // Hide popup
-        this.hidePitchPopup();
-
-        // If currently playing, restart with new pitch
-        if (this.state.isPlaying) {
-            const currentIndex = this.state.currentIndex;
-            this._cancelSpeech();
-            this.state.currentIndex = currentIndex;
-            this.play();
-        }
-    },
-
-    /**
-     * Toggle pitch popup
-     */
-    togglePitchPopup: function() {
-        if (this.elements.pitchPopup) {
-            this.elements.pitchPopup.classList.toggle('visible');
-            this.updatePitchPopup();
-
-            // Position popup above pitch button
-            if (this.elements.pitchPopup.classList.contains('visible')) {
-                const btnRect = this.elements.pitchBtn.getBoundingClientRect();
-                this.elements.pitchPopup.style.left = (btnRect.left + btnRect.width / 2 - 35) + 'px';
-            }
-        }
-    },
-
-    /**
-     * Hide pitch popup
-     */
-    hidePitchPopup: function() {
-        if (this.elements.pitchPopup) {
-            this.elements.pitchPopup.classList.remove('visible');
-        }
-    },
-
-    /**
-     * Update pitch popup active state
-     */
-    updatePitchPopup: function() {
-        if (this.elements.pitchPopup) {
-            const buttons = this.elements.pitchPopup.querySelectorAll('button');
-            buttons.forEach(btn => {
-                const btnPitch = parseFloat(btn.textContent);
-                btn.classList.toggle('active', btnPitch === this.state.pitch);
-            });
-        }
-    },
-
-    // ===== UI Updates =====
-
-    showPlayer: function() {
-        if (this.elements.player) {
-            this.elements.player.classList.add('visible');
-            document.body.classList.add('tts-active');
-        }
-    },
-
-    hidePlayer: function() {
-        if (this.elements.player) {
-            this.elements.player.classList.remove('visible');
-            document.body.classList.remove('tts-active');
-        }
-    },
-
-    updatePlayPauseButton: function() {
-        if (this.elements.playPauseBtn) {
-            this.elements.playPauseBtn.textContent = this.state.isPlaying ? '⏸' : '▶';
-            this.elements.playPauseBtn.title = this.state.isPlaying ? 'Pause' : 'Play';
-        }
-    },
-
-    updateTtsButton: function() {
-        if (this.elements.ttsBtn) {
-            this.elements.ttsBtn.classList.toggle('active', this.state.isActive);
-            this.elements.ttsBtn.classList.toggle('playing', this.state.isPlaying);
-        }
-    },
-
-    updateProgress: function() {
-        if (!this.elements.progressFill || !this.elements.timeDisplay) return;
-
-        const totalSegments = this.state.segments.length;
-        const currentIndex = this.state.currentIndex;
-
-        // Calculate progress based on segment index
-        const progress = totalSegments > 0 ? (currentIndex / totalSegments) * 100 : 0;
-        this.elements.progressFill.style.width = progress + '%';
-
-        // Calculate time estimates
-        const totalTime = TtsSegmenter.estimateTotalTime(this.state.segments, this.state.speed);
-        let elapsedTime = 0;
-        for (let i = 0; i < currentIndex; i++) {
-            elapsedTime += TtsSegmenter.estimateReadingTime(this.state.segments[i].text, this.state.speed);
-        }
-
-        this.elements.timeDisplay.textContent =
-            TtsSegmenter.formatTime(elapsedTime) + ' / ' + TtsSegmenter.formatTime(totalTime);
-    },
-
-    startProgressInterval: function() {
-        this.stopProgressInterval();
-        this.progressInterval = setInterval(() => {
-            this.updateProgress();
-        }, 1000);
-    },
-
-    stopProgressInterval: function() {
-        if (this.progressInterval) {
-            clearInterval(this.progressInterval);
-            this.progressInterval = null;
-        }
-    },
-
-    // ===== Highlighting =====
-
-    highlightSegment: function(index) {
-        // Remove previous highlight
-        this.removeHighlight();
-
-        // Add highlight to current segment
-        const segment = this.state.segments[index];
-        if (segment && segment.element) {
-            segment.element.classList.add('tts-current');
-        }
-    },
-
-    removeHighlight: function() {
-        document.querySelectorAll('.tts-current').forEach(el => {
-            el.classList.remove('tts-current');
-        });
-    },
-
-    scrollToSegment: function(index) {
-        const segment = this.state.segments[index];
-        if (!segment || !segment.element) return;
-
-        const main = document.getElementById('main');
-        const rect = segment.element.getBoundingClientRect();
-        const mainRect = main.getBoundingClientRect();
-
-        // Check if element is already visible
-        const isVisible = rect.top >= mainRect.top && rect.bottom <= mainRect.bottom;
-        if (isVisible) return;
-
-        // Scroll so element is ~30% from top
-        const targetScroll = main.scrollTop + rect.top - mainRect.top - (mainRect.height * 0.3);
-
-        main.scrollTo({
-            top: Math.max(0, targetScroll),
-            behavior: 'smooth'
-        });
-    },
-
-    // ===== Click-to-Play =====
-
-    /**
-     * Add click handlers to all segments for click-to-play
-     */
-    addSegmentClickHandlers: function() {
-        const self = this;
-        this.state.segmentClickHandlers = [];
-
-        this.state.segments.forEach((segment, index) => {
-            if (segment.element) {
-                const handler = function(e) {
-                    // Don't interfere with text selection or link clicks
-                    if (window.getSelection().toString().length > 0) return;
-                    if (e.target.tagName === 'A') return;
-                    if (e.target.closest('a')) return;
-
-                    self.playFromSegment(index);
-                };
-
-                segment.element.addEventListener('click', handler);
-                self.state.segmentClickHandlers.push({ element: segment.element, handler: handler });
-            }
-        });
-    },
-
-    /**
-     * Remove click handlers from segments
-     */
-    removeSegmentClickHandlers: function() {
-        this.state.segmentClickHandlers.forEach(item => {
-            if (item.element && item.handler) {
-                item.element.removeEventListener('click', item.handler);
-            }
-        });
-        this.state.segmentClickHandlers = [];
-    },
-
-    // ===== Word Tracking (Chrome/Edge only) =====
-
-    /**
-     * Prepare word tracking for a segment
-     * Preserves existing highlights and other markup
-     */
-    prepareWordTracking: function(segment) {
-        if (!segment || !segment.element) return;
-
-        // Store original HTML to restore later
-        this.state.currentSegmentText = segment.element.innerHTML;
-
-        // Walk through text nodes and wrap words while preserving structure
-        let wordIndex = 0;
-        const wrapTextNodes = (node) => {
-            if (node.nodeType === Node.TEXT_NODE) {
-                const text = node.textContent;
-                if (!text.trim()) return; // Skip whitespace-only nodes
-
-                const parts = text.split(/(\s+)/);
-                const fragment = document.createDocumentFragment();
-
-                parts.forEach((part) => {
-                    if (part.trim()) {
-                        const span = document.createElement('span');
-                        span.className = 'tts-word';
-                        span.dataset.wordIndex = wordIndex;
-                        span.textContent = part;
-                        fragment.appendChild(span);
-                        wordIndex++;
-                    } else if (part) {
-                        // Keep whitespace as text node
-                        fragment.appendChild(document.createTextNode(part));
-                    }
-                });
-
-                node.parentNode.replaceChild(fragment, node);
-            } else if (node.nodeType === Node.ELEMENT_NODE) {
-                // Process child nodes (make a copy since we're modifying)
-                Array.from(node.childNodes).forEach(child => wrapTextNodes(child));
-            }
-        };
-
-        // Process all child nodes of the segment element
-        Array.from(segment.element.childNodes).forEach(child => wrapTextNodes(child));
-
-        this.state.wordSpans = Array.from(segment.element.querySelectorAll('.tts-word'));
-        this.state.wordTrackingEnabled = true;
-        this.state.wordTrackingElement = segment.element;
-    },
-
-    /**
-     * Escape HTML special characters
-     */
-    escapeHtml: function(text) {
-        const div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
-    },
-
-    /**
-     * Handle word boundary event from TTS engine
-     */
-    onWordBoundary: function(event) {
-        if (!this.state.wordTrackingEnabled || event.name !== 'word') return;
-
-        const segment = this.state.segments[this.state.currentIndex];
-        if (!segment) return;
-
-        // Find which word corresponds to charIndex
-        const text = segment.text;
-        let charCount = 0;
-        let wordIndex = 0;
-
-        const words = text.split(/\s+/).filter(w => w.length > 0);
-        for (let i = 0; i < words.length; i++) {
-            if (charCount >= event.charIndex) {
-                wordIndex = i;
-                break;
-            }
-            charCount += words[i].length + 1; // +1 for space
-            wordIndex = i + 1;
-        }
-
-        // Clamp to valid range
-        wordIndex = Math.min(wordIndex, this.state.wordSpans.length - 1);
-
-        // Update word highlights
-        this.highlightWord(wordIndex);
-    },
-
-    /**
-     * Highlight the current word and mark previous words as spoken
-     */
-    highlightWord: function(index) {
-        this.state.wordSpans.forEach((span, i) => {
-            span.classList.remove('tts-word-current', 'tts-word-spoken');
-            if (i < index) {
-                span.classList.add('tts-word-spoken');
-            } else if (i === index) {
-                span.classList.add('tts-word-current');
-            }
-        });
-    },
-
-    /**
-     * Restore segment HTML after word tracking
-     * Removes tts-word spans while preserving other markup (highlights, etc.)
-     */
-    restoreSegmentHtml: function() {
-        const element = this.state.wordTrackingElement;
-        if (element) {
-            // Remove tts-word spans but keep their content
-            const wordSpans = element.querySelectorAll('.tts-word');
-            wordSpans.forEach(span => {
-                // Replace span with its text content
-                const text = document.createTextNode(span.textContent);
-                span.parentNode.replaceChild(text, span);
-            });
-            // Normalize to merge adjacent text nodes
-            element.normalize();
-        }
-        this.state.wordTrackingEnabled = false;
-        this.state.wordTrackingElement = null;
-        this.state.wordSpans = [];
-        this.state.currentSegmentText = '';
-    },
-
-    // ===== Persistence =====
-
-    loadSettings: function() {
-        this.state.speed = parseFloat(localStorage.getItem('tts_speed')) || 1.0;
-        this.state.pitch = parseFloat(localStorage.getItem('tts_pitch')) || 1.0;
-        this.state.autoScroll = localStorage.getItem('tts_autoScroll') !== 'false';
-        this.state.highlightText = localStorage.getItem('tts_highlightText') !== 'false';
-
-        // Update speed button
-        if (this.elements.speedBtn) {
-            this.elements.speedBtn.textContent = this.state.speed + 'x';
-        }
-
-        // Update pitch button
-        if (this.elements.pitchBtn) {
-            this.elements.pitchBtn.textContent = this.state.pitch.toFixed(1);
-        }
-    },
-
-    saveSettings: function() {
-        localStorage.setItem('tts_speed', this.state.speed);
-        localStorage.setItem('tts_autoScroll', this.state.autoScroll);
-        localStorage.setItem('tts_highlightText', this.state.highlightText);
-    },
-
-    getPositionKey: function() {
-        return `tts_position_${this.bookId}_${this.chapterIndex}`;
-    },
-
-    loadPosition: function() {
-        const saved = localStorage.getItem(this.getPositionKey());
-        return saved !== null ? parseInt(saved, 10) : null;
-    },
-
-    savePosition: function() {
-        localStorage.setItem(this.getPositionKey(), this.state.currentIndex);
-    },
-
-    clearPosition: function() {
-        localStorage.removeItem(this.getPositionKey());
-    },
-
-    // ===== Keyboard Shortcuts =====
-
-    setupKeyboardShortcuts: function() {
-        document.addEventListener('keydown', (e) => {
-            // Don't trigger when typing in inputs
-            if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') {
-                return;
-            }
-
-            // Only handle shortcuts when TTS is active
-            if (!this.state.isActive) return;
-
-            switch (e.key) {
-                case ' ':
-                    e.preventDefault();
-                    this.playPause();
-                    break;
-                case '[':
-                    e.preventDefault();
-                    this.prevSegment();
-                    break;
-                case ']':
-                    e.preventDefault();
-                    this.nextSegment();
-                    break;
-                case 'Escape':
-                    e.preventDefault();
-                    this.close();
-                    break;
-            }
-        });
     }
 };
 
-// Global functions for onclick handlers
-function toggleTts() {
-    TtsPlayer.toggle();
-}
-
-function ttsPlayPause() {
-    TtsPlayer.playPause();
-}
-
-function ttsPrevParagraph() {
-    TtsPlayer.prevSegment();
-}
-
-function ttsNextParagraph() {
-    TtsPlayer.nextSegment();
-}
-
-function closeTtsPlayer() {
-    TtsPlayer.close();
-}
-
-function toggleSpeedMenu() {
-    TtsPlayer.toggleSpeedPopup();
-}
-
-function setTtsSpeed(speed) {
-    TtsPlayer.setSpeed(speed);
-}
-
-function togglePitchMenu() {
-    TtsPlayer.togglePitchPopup();
-}
-
-function setTtsPitch(pitch) {
-    TtsPlayer.setPitch(pitch);
-}
-
-// Export for use in other modules
-if (typeof window !== 'undefined') {
-    window.TtsPlayer = TtsPlayer;
-}
+window.TtsPlayer = TtsPlayer;
