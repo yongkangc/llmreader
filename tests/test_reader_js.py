@@ -12,7 +12,7 @@ FUNCTIONS = ["findTextEntry", "wrapIndexedText", "resolveHighlightOffsets", "fin
              "progressPayload", "saveProgress", "delayedSave", "saveLeftPage", "saveHiddenPage", "saveOpenedChapter", "getRangeOffsets", "createRangeFromOffsets", "getTextNodesInRange", "saveReopenedPage", "scrollToPercent",
              "loadSavedProgress", "isSavedHere",
              "overallPercentFor", "linksToSpot", "chapterFitsWindow", "waitUntilScrollable", "restoreScrollPosition",
-             "trackScrollRatio", "keepPositionOnResize",
+             "trackScrollRatio", "keepPositionOnResize", "forgetKeyScroll", "scrollByKey",
              "setupTocScrollSpy", "collectSearchRuns", "highlightInChapter",
              "clearInChapterHighlights", "markCurrentMatch", "refreshSearchMatches",
              "lowercaseWithOffsets",
@@ -83,6 +83,7 @@ const READER = { root: '', chapterIndex: 0 }, bookId = 'b', chapterIndex = 0;
 let totalChapters = 1;
 globalThis.Node = { TEXT_NODE: 3 };
 let changedHighlightIds = new Set();
+let placedAt = null, readerMoved = false;
 let scrollRestored = true, lastSavedProgress = null, inFlightSave = null, timesHidden = 0;
 let position = 0.1, beaconAccepts = true;
 const UNCACHED = { cache: 'no-store' };
@@ -1107,3 +1108,41 @@ def test_a_search_link_scrolls_to_its_match(si, selected):
         const opened = restoreSearch(); await wait(250);
         await respond(0, true, false, {{ results: [{{ chapter_index: 0, matches: [{{}}, {{}}, {{}}, {{}}] }}] }}); await opened"""
     assert run_js(f"(async () => {{ {steps}; return [scrolls.at(-1), searchCurrentIndex]; }})()") == [selected, selected]
+
+
+# The server's progress arrives after the page already opened at `placed`.
+@pytest.mark.parametrize("exact, latest, moved, result, saved", [
+    ("true", '{ chapter_index: 0, scroll_percent: 0.4 }', "false", 0.4, 0),
+    ("true", '{ chapter_index: 0, scroll_percent: 0.4 }', "true", 0.6, 1),  # already reading on: stays, and is saved
+    ("false", '{ chapter_index: 0, scroll_percent: 0.4 }', "true", 0.4, 0),  # e.g. a late image: it wasn't the right place
+    ("true", '{ chapter_index: 0, scroll_percent: 0.7 }', "true", 0.7, 0),  # read further on another device
+    ("true", '{ chapter_index: 3, scroll_percent: 0.7 }', "false", 0, 0),
+    ("true", '{ chapter_index: 3, scroll_percent: 0.7 }', "true", 0.6, 0),
+    ("true", "null", "false", 0.6, 0),  # no answer: stays
+])
+def test_opening_place_is_checked_against_the_latest_progress(exact, latest, moved, result, saved):
+    setup = f"""
+        placedAt = {{ percent: 0.4, isExact: {exact} }}; readerMoved = {moved}; scrollRestored = false; position = 0.6;
+        globalThis.pageLoaded = Promise.resolve(); globalThis.window = {{ location: {{ hash: '', search: '' }} }};
+        let saves = 0;"""
+    steps = f"""(async () => {{
+        loadSavedProgress = async () => ({latest}); chapterFitsWindow = () => false;
+        scrollToPercent = percent => {{ position = percent; }}; saveProgress = () => {{ saves++; }};
+        await restoreScrollPosition(); return [position, saves, scrollRestored]; }})()"""
+    assert run_js(steps, setup) == [result, saved, True]
+
+
+@pytest.mark.parametrize("steps, top", [
+    ("scrollByKey(100); scrollByKey(100); scrollByKey(100)", 1300),  # before the page has moved at all
+    ("scrollByKey(100); scrollByKey(-100)", 1000),
+    ("for (let i = 0; i < 20; i++) scrollByKey(100)", 1300),
+    ("scrollByKey(100); for (let i = 0; i < 20; i++) scrollByKey(100, 'smooth', true)", 1100),  # held down
+    ("scrollByKey(100); forgetKeyScroll(); scrollByKey(100)", 1100),
+    ("main.scrollTop = 1950; scrollByKey(100)", 2000),
+    ("main.scrollTop = 50; scrollByKey(-100)", 0),
+])
+def test_key_presses_add_up_while_scrolling(steps, top):
+    setup = """const KEY_SCROLL_DURATION = 700, KEY_SCROLL_STEPS_AHEAD = 3; let keyScrollTarget = null, keyScrollTimer = null, goal = null;
+        const main = { scrollTop: 1000, scrollHeight: 2500, clientHeight: 500, scrollTo: ({ top }) => { goal = top; } };
+        document.getElementById = () => main;"""
+    assert run_js(f"(() => {{ {steps}; return goal; }})()", setup) == top

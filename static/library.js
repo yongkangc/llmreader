@@ -340,6 +340,13 @@
     updateOnline();
     refreshOffline();
 
+    // Have the books most likely to be opened ready
+    const chapterUrlOf = (element) => element.closest('a[href*="/read/"]')?.getAttribute('href');
+    prefetchOnIntent(chapterUrlOf, 'open');
+    whenIdle(() => document.querySelectorAll('.resume > a').forEach((link, i) => {
+        if (i < 3) prefetchChapter(chapterUrlOf(link), 'open');
+    }));
+
     if ('serviceWorker' in navigator) {
         navigator.serviceWorker.register(`${ROOT}/sw.js`, { scope: `${ROOT}/` })
             .catch((error) => console.error('[Offline] SW registration failed:', error));

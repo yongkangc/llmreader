@@ -63,6 +63,7 @@ Organize your books with tags, track reading progress, and pick up where you lef
 
 Clean, distraction-free reading with powerful navigation.
 
+- **No waiting** — The next and previous chapters load ahead, and a book opens right at your place (needs HTTPS or localhost)
 - **One-click copy** — Copy entire chapter for LLM
 - **Dark mode** — Easy on the eyes
 - **Interactive TOC** — Jump to any section

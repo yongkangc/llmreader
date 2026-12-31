@@ -58,16 +58,21 @@ body.page-reader:not(.dark-mode):not(.warm-mode) {
     --bg-sidebar: #f8f9fa;
 }
 
+/* The chapter's colours change at once with the theme: fading them restyles every paragraph on every frame, which
+   freezes long chapters for over a second. */
+
+body.page-reader { transition: none; }
+
 /* Layout */
-body { margin: 0; padding: 0; display: flex; height: 100vh; height: 100dvh; overflow: hidden; font-family: "Georgia", serif; background: var(--bg-main); transition: background-color 0.3s, color 0.3s; }
+body { margin: 0; padding: 0; display: flex; height: 100vh; height: 100dvh; overflow: hidden; font-family: "Georgia", serif; background: var(--bg-main); }
 
 /* Sidebar */
-#sidebar { width: 300px; background: var(--bg-sidebar); border-right: 1px solid var(--border-light); overflow-y: auto; padding: 60px 20px 20px 20px; flex-shrink: 0; transition: transform 0.3s var(--ease, ease), background-color 0.3s, border-color 0.3s; position: relative; z-index: 10; scrollbar-width: thin; scrollbar-color: var(--border-subtle) transparent; }
+#sidebar { width: 300px; background: var(--bg-sidebar); border-right: 1px solid var(--border-light); overflow-y: auto; padding: 60px 20px 20px 20px; flex-shrink: 0; transition: transform 0.3s var(--ease, ease); position: relative; z-index: 10; scrollbar-width: thin; scrollbar-color: var(--border-subtle) transparent; }
 
 /* Sidebar Collapsed State */
 body.sidebar-collapsed #sidebar { transform: translateX(-100%); width: 0; padding: 0; border-right: none; overflow: hidden; }
-.nav-header { font-family: -apple-system, sans-serif; font-weight: bold; color: var(--text-secondary); margin-bottom: 15px; padding-bottom: 10px; border-bottom: 1px solid var(--border-medium); transition: color 0.3s, border-color 0.3s; }
-.nav-home { display: block; margin-bottom: 20px; color: var(--accent-primary); text-decoration: none; font-family: -apple-system, sans-serif; font-size: 0.9em; transition: color 0.3s; }
+.nav-header { font-family: -apple-system, sans-serif; font-weight: bold; color: var(--text-secondary); margin-bottom: 15px; padding-bottom: 10px; border-bottom: 1px solid var(--border-medium); }
+.nav-home { display: block; margin-bottom: 20px; color: var(--accent-primary); text-decoration: none; font-family: -apple-system, sans-serif; font-size: 0.9em; }
 
 /* TOC Tree */
 ul.toc-list { list-style: none; padding-left: 0; margin: 0; }
@@ -101,8 +106,8 @@ body.dark-mode a.toc-link.active {
 }
 
 /* Main Content */
-#main { flex-grow: 1; overflow-y: auto; position: relative; scroll-behavior: smooth; overscroll-behavior-y: contain; scroll-padding-top: 80px; background: var(--bg-main); transition: background-color 0.3s; -webkit-overflow-scrolling: touch; }
-.content-container { width: 100%; max-width: var(--reader-shell-width); margin: 0 auto; padding: var(--reader-top-padding) var(--reader-side-padding) var(--reader-bottom-padding); line-height: 1.72; font-size: 18px; color: var(--text-primary); position: relative; transition: color 0.3s, background-color 0.3s; text-rendering: optimizeLegibility; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; background: var(--bg-main); min-height: 100vh; }
+#main { flex-grow: 1; overflow-y: auto; position: relative; overscroll-behavior-y: contain; scroll-padding-top: 20px; background: var(--bg-main); -webkit-overflow-scrolling: touch; }
+.content-container { width: 100%; max-width: var(--reader-shell-width); margin: 0 auto; padding: var(--reader-top-padding) var(--reader-side-padding) var(--reader-bottom-padding); line-height: 1.72; font-size: 18px; color: var(--text-primary); position: relative; text-rendering: optimizeLegibility; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; background: var(--bg-main); min-height: 100vh; }
 
 /* Expand content when sidebar is collapsed */
 body.sidebar-collapsed .content-container { max-width: 1040px; }
@@ -110,11 +115,11 @@ body.sidebar-collapsed .content-container { max-width: 1040px; }
 /* Content Styling (Basic normalization for the book HTML) */
 .book-content img { max-width: 100%; height: auto; display: block; margin: 20px auto; }
 .book-content { max-width: var(--reader-measure); margin: 0 auto; line-height: inherit; letter-spacing: 0; overflow-wrap: break-word; }
-.book-content h1, .book-content h2, .book-content h3 { font-family: var(--font-sans, -apple-system, sans-serif); color: var(--heading-color); transition: color 0.3s; line-height: 1.22; text-wrap: balance; }
+.book-content h1, .book-content h2, .book-content h3 { font-family: var(--font-sans, -apple-system, sans-serif); color: var(--heading-color); line-height: 1.22; text-wrap: balance; }
 .book-content h1 { font-size: 1.55em; margin: 0 0 1.05em; padding-top: 0.2em; }
 .book-content h2 { font-size: 1.32em; margin: 2.25em 0 0.75em; }
 .book-content h3 { font-size: 1.14em; margin: 1.8em 0 0.65em; }
-.book-content p { margin: 0 0 1.05em; text-align: left; color: var(--text-primary); transition: color 0.3s; word-break: normal; overflow-wrap: break-word; hyphens: auto; }
+.book-content p { margin: 0 0 1.05em; text-align: left; color: var(--text-primary); word-break: normal; overflow-wrap: break-word; hyphens: auto; }
 .book-content p + p { margin-top: 0.25em; }
 .book-content blockquote { margin: 1.6em 0; padding: 0.2em 0 0.2em 1.2em; border-left: 2px solid var(--border-medium); color: var(--text-secondary); }
 .book-content ul, .book-content ol { margin: 1.1em 0 1.25em; padding-left: 1.4em; }
@@ -899,8 +904,7 @@ mark.highlight:hover + .inline-note-placeholder,
 }
 
 @media (prefers-reduced-motion: reduce) {
-    #main { scroll-behavior: auto; }
-    #sidebar, .content-container, .reading-progress-fill { transition-duration: 0.01ms; }
+    #sidebar, .reading-progress-fill { transition-duration: 0.01ms; }
 }
 
 /* Search Bar - slide down animation */
@@ -1074,3 +1078,17 @@ body.dark-mode .search-results-chapter-title {
         z-index: 1;
     }
 }
+
+/* Opening at a saved place: nothing is shown until the inline script in reader.html is there.
+   Not laying the chapter out over and over while it arrives also opens long ones much sooner. */
+#main.placing .book-content { display: none; }
+
+/* Chapters fade into each other while the table of contents stays put. */
+@media (prefers-reduced-motion: no-preference) {
+    @view-transition { navigation: auto; }
+    ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation-duration: 0.12s; }
+}
+
+/* No wait for a possible double tap, and an answer to every tap */
+a, button { touch-action: manipulation; }
+.nav-btn:active, .toc-link:active, .top-btn:active, .sidebar-toggle:active { opacity: 0.6; }
