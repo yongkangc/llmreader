@@ -133,7 +133,7 @@
 
             <!-- Top Action Buttons -->
             <div class="top-actions">
-                <button class="top-btn" id="ttsBtn" onclick="toggleTts()" title="Read aloud">
+                <button class="top-btn" id="ttsBtn" title="Read aloud" aria-label="Read aloud">
                     <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
                         <path d="M11.536 14.01A8.473 8.473 0 0 0 14.026 8a8.473 8.473 0 0 0-2.49-6.01l-.708.707A7.476 7.476 0 0 1 13.025 8c0 2.071-.84 3.946-2.197 5.303l.708.707z"/>
                         <path d="M10.121 12.596A6.48 6.48 0 0 0 12.025 8a6.48 6.48 0 0 0-1.904-4.596l-.707.707A5.483 5.483 0 0 1 11.025 8a5.483 5.483 0 0 1-1.61 3.89l.706.706z"/>
@@ -293,47 +293,47 @@
             <div class="highlight-note-tooltip" id="noteTooltip"></div>
         </div>
 
-        <!-- TTS Player Bar -->
-        <div class="tts-player" id="ttsPlayer">
-            <button class="tts-btn" id="ttsPlayPause" onclick="ttsPlayPause()" title="Play/Pause" aria-label="Play or pause">⏸</button>
-            <button class="tts-btn" onclick="ttsPrevParagraph()" title="Previous paragraph" aria-label="Previous paragraph">◀◀</button>
-            <button class="tts-btn" onclick="ttsNextParagraph()" title="Next paragraph" aria-label="Next paragraph">▶▶</button>
-            <div class="tts-progress-container">
-                <div class="tts-progress" id="ttsProgress">
-                    <div class="tts-progress-fill" id="ttsProgressFill">
-                        <div class="tts-progress-knob"></div>
-                    </div>
-                </div>
+        <!-- Read-aloud player -->
+        <div class="tts-player" id="ttsPlayer" role="region" aria-label="Read aloud" inert>
+            <button class="tts-follow" id="ttsFollow" hidden>
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
+                Back to reading
+            </button>
+            <div class="tts-hint" id="ttsHint" hidden>Tap any sentence to read from there</div>
+            <div class="tts-controls">
+                <button class="tts-btn" id="ttsPrevParagraph" title="Previous paragraph (Shift+↑)" aria-label="Previous paragraph"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 11l6-6 6 6M6 18l6-6 6 6"/></svg></button>
+                <button class="tts-btn" id="ttsPrevSentence" title="Previous sentence (↑)" aria-label="Previous sentence"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg></button>
+                <button class="tts-btn" id="ttsPlayPause" title="Play (Space)" aria-label="Play">
+                    <svg class="tts-play-icon" width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13a.8.8 0 0 0 1.2.7l10.6-6.5a.8.8 0 0 0 0-1.4L9.2 4.8A.8.8 0 0 0 8 5.5z"/></svg>
+                    <svg class="tts-pause-icon" width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6.5" y="5" width="4" height="14" rx="1"/><rect x="13.5" y="5" width="4" height="14" rx="1"/></svg>
+                </button>
+                <button class="tts-btn" id="ttsNextSentence" title="Next sentence (↓)" aria-label="Next sentence"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+                <button class="tts-btn" id="ttsNextParagraph" title="Next paragraph (Shift+↓)" aria-label="Next paragraph"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l6 6 6-6M6 13l6 6 6-6"/></svg></button>
             </div>
-            <span class="tts-time" id="ttsTime">0:00 / 0:00</span>
-            <button class="tts-speed" id="ttsSpeed" onclick="toggleSpeedMenu()" title="Speed" aria-label="Playback speed">1.0x</button>
-            <button class="tts-pitch" id="ttsPitch" onclick="togglePitchMenu()" title="Pitch" aria-label="Voice pitch">1.0</button>
-            <button class="tts-btn tts-close" onclick="closeTtsPlayer()" title="Close" aria-label="Close read-aloud player">✕</button>
+            <div class="tts-place">
+                <input type="range" class="tts-slider" id="ttsSlider" min="0" max="0" value="0" step="1" aria-label="Place in the chapter">
+                <span class="tts-time" id="ttsTime"></span>
+                <span class="tts-message" id="ttsMessage" role="status"></span>
+            </div>
+            <button class="tts-btn tts-speed" id="ttsSettingsBtn" title="Voice and speed" aria-label="Voice and speed" aria-expanded="false" aria-controls="ttsSettings">1×</button>
+            <button class="tts-btn" id="ttsClose" title="Close (Esc)" aria-label="Close the read-aloud player"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+
+            <div class="tts-settings" id="ttsSettings" role="group" aria-label="Voice and speed" hidden>
+                <label for="ttsVoice">Voice</label>
+                <select id="ttsVoice"></select>
+                <span id="ttsSpeedLabel">Speed</span>
+                <div class="tts-speeds" id="ttsSpeeds" role="group" aria-labelledby="ttsSpeedLabel">
+                    {% for speed in ["0.5", "0.75", "1", "1.25", "1.5", "1.75", "2"] %}<button data-speed="{{ speed }}">{{ speed }}</button>{% endfor %}
+                </div>
+                <label for="ttsPitch">Pitch</label>
+                <input type="range" class="tts-slider" id="ttsPitch" min="0.5" max="1.5" step="0.05" value="1">
+            </div>
         </div>
 
         <div class="reading-progress" id="readingProgress" role="progressbar" aria-label="Book reading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
             <div class="reading-progress-fill" id="readingProgressFill"></div>
         </div>
         <div class="reading-progress-status" id="readingProgressStatus" aria-hidden="true">Section {{ chapter_index + 1 }} of {{ book.spine|length }}</div>
-
-        <!-- TTS Speed Selection Popup -->
-        <div class="tts-speed-popup" id="ttsSpeedPopup">
-            <button onclick="setTtsSpeed(0.5)">0.5x</button>
-            <button onclick="setTtsSpeed(0.75)">0.75x</button>
-            <button onclick="setTtsSpeed(1.0)">1.0x</button>
-            <button onclick="setTtsSpeed(1.25)">1.25x</button>
-            <button onclick="setTtsSpeed(1.5)">1.5x</button>
-            <button onclick="setTtsSpeed(2.0)">2.0x</button>
-        </div>
-
-        <!-- TTS Pitch Selection Popup -->
-        <div class="tts-pitch-popup" id="ttsPitchPopup">
-            <button onclick="setTtsPitch(0.5)">0.5</button>
-            <button onclick="setTtsPitch(0.75)">0.75</button>
-            <button onclick="setTtsPitch(1.0)">1.0</button>
-            <button onclick="setTtsPitch(1.25)">1.25</button>
-            <button onclick="setTtsPitch(1.5)">1.5</button>
-        </div>
     </main>
 
     <script>
@@ -356,6 +356,7 @@
             bookId: {{ book_id | tojson }},
             chapterIndex: {{ chapter_index }},
             chapterHref: {{ current_chapter.href | tojson }},
+            language: {{ book.metadata.language | tojson }},
             prevIdx: {{ prev_idx | tojson }},
             nextIdx: {{ next_idx | tojson }},
             totalChapters: {{ book.spine | length }},
@@ -372,10 +373,7 @@
     <script src="{{ root_path }}/static/tts/tts.js?v={{ asset_version }}"></script>
     <script src="{{ root_path }}/static/tts/tts-player.js?v={{ asset_version }}"></script>
     <script>
-        // Initialize TTS Player with book context
-        window.addEventListener('load', () => {
-            TtsPlayer.init(READER.bookId, READER.chapterIndex);
-        });
+        TtsPlayer.init();
     </script>
 
     <!-- Offline Support -->

@@ -257,8 +257,8 @@ function setupTocScrollSpy() {
     [main, content.parentElement, content].forEach(el => resizeObserver.observe(el));
     // Within a box of fixed height, or between two places, things can also change without
     // changing the chapter's height: typography, opening and typing notes (which sets their
-    // height), and the paragraph read aloud, all through classes and styles. Reading aloud
-    // changes those with every word, so wait for the next scroll to measure.
+    // height), all through classes and styles. Those can change often, e.g. while typing, so
+    // wait for the next scroll to measure.
     new MutationObserver(() => { sectionOffsetsStale = true; })
         .observe(content, { attributes: true, attributeFilter: ['class', 'style'], subtree: true });
     // Showing highlights and notes,
@@ -793,7 +793,6 @@ document.addEventListener('keydown', function(e) {
             scrollByKey(scrollAmount, scrollBehavior, e.repeat);
             break;
         case ' ':
-            if (typeof TtsPlayer !== 'undefined' && TtsPlayer.state && TtsPlayer.state.isActive) return;
             e.preventDefault();
             scrollByKey(e.shiftKey ? -scrollAmount : scrollAmount, scrollBehavior, e.repeat);
             break;
